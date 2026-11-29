@@ -37,6 +37,23 @@ int Assembler::assembleSource(
         (std::istreambuf_iterator<char>(source)),
         std::istreambuf_iterator<char>()
     );
+    const int status = assembleText(std::move(sourceText), std::move(sourcefile), std::move(destinationfile),
+                                    printListing, maximumImageSize, std::move(symbols), printSymbols);
+    return status == ERR_OUTPUT_IO ? ERR_ASM_FAIL : status; // Preserve the existing assembler CLI/API codes.
+}
+
+int Assembler::assembleText(
+    std::string sourceText,
+    std::string sourcefile,
+    std::string destinationfile,
+    bool printListing,
+    uint64_t maximumImageSize,
+    std::map<std::string, uint32_t> symbols,
+    bool printSymbols
+)
+{
+    ErrorBucket::clear();
+    filename = sourcefile;
     if (sourceText.size() >= 3 &&
         static_cast<uint8_t>(sourceText[0]) == 0xef &&
         static_cast<uint8_t>(sourceText[1]) == 0xbb &&
@@ -87,7 +104,7 @@ int Assembler::assembleSource(
         std::ofstream destination(destinationfile, std::ios::binary);
         if (!destination.is_open()) {
             std::cerr << "Unable to open output file: " << destinationfile << '\n';
-            return ERR_ASM_FAIL;
+            return ERR_OUTPUT_IO;
         }
         if (!output.empty()) {
             destination.write(
@@ -97,7 +114,7 @@ int Assembler::assembleSource(
         }
         if (!destination) {
             std::cerr << "Failed while writing output file: " << destinationfile << '\n';
-            return ERR_ASM_FAIL;
+            return ERR_OUTPUT_IO;
         }
         if (printSymbols) {
             for (const auto& symbol : context.symMap) {

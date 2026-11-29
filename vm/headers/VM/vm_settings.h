@@ -29,10 +29,10 @@ struct vm_config {
     uint16_t displayH;
     uint16_t displayR;
     uint32_t mem_size;
-    float timer_speedup_factor;
+    float timer_speedup_factor; // Legacy interval multiplier: >1 means slower ticks.
     uint32_t entrypoint;
     uint64_t cycle_count;
-    uint64_t timer_interval;
+    uint64_t timer_interval; // Real milliseconds, independent of CPU frequency.
     char bios_path[1024];
 };
 

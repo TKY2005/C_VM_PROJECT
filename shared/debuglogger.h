@@ -14,6 +14,6 @@ void log_init();
 
 void log_close();
 
-void printd(char* log, ...);
+void printd(const char* log, ...);
 
 #endif

@@ -1,0 +1,97 @@
+{
+  "name": "tkyc",
+  "displayName": "TKYC Language Support",
+  "description": "TKYC highlighting, diagnostics, navigation, completion, and signature help.",
+  "version": "2.6.0",
+  "publisher": "tkyc-local",
+  "private": true,
+  "extensionKind": ["workspace"],
+  "engines": {
+    "vscode": "^1.96.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onLanguage:tkyc"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    }
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "tkyc",
+        "aliases": [
+          "TKYC",
+          "tkyc"
+        ],
+        "extensions": [
+          ".tkyc"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "tkyc",
+        "scopeName": "source.tkyc",
+        "path": "./syntaxes/tkyc.tmLanguage.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "tkyc.restartServer",
+        "title": "TKYC: Restart Language Server"
+      }
+    ],
+    "configuration": {
+      "title": "TKYC",
+      "properties": {
+        "tkyc.serverPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine-overridable",
+          "description": "Absolute path to tkyc-lsp. Leave empty to use the server bundled with this extension."
+        },
+        "tkyc.trace.server": {
+          "type": "string",
+          "enum": [
+            "off",
+            "messages",
+            "verbose"
+          ],
+          "default": "off",
+          "description": "Trace communication with the TKYC language server."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p .",
+    "build:server": "node scripts/build-server.mjs",
+    "build": "npm run build:server && npm run compile",
+    "vscode:prepublish": "npm run build",
+    "package": "node scripts/package.mjs",
+    "test": "npm run compile && node --test tests/*.test.cjs",
+    "test:editor": "npm run compile && node tests/run-editor.cjs"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^11.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.5",
+    "@types/vscode": "^1.96.0",
+    "@vscode/test-electron": "^3.1.0",
+    "@vscode/vsce": "^4.1.1",
+    "typescript": "^7.0.2",
+    "vscode-oniguruma": "^2.0.1",
+    "vscode-textmate": "^9.3.2"
+  },
+  "overrides": {
+    "minimatch": "11.0.1"
+  }
+}

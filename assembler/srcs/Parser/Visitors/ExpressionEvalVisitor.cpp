@@ -52,7 +52,29 @@ std::any ExpressionEvalVisitor::visit(Number& a, AsmContext& c)
 std::any ExpressionEvalVisitor::visit(Binary& a, AsmContext& c)
 {
     uint32_t left = std::any_cast<uint32_t>(eval(*a.left, c));
+    const auto& op = a.oper.tokenstr;
+    if (op == "&&" && !left) return uint32_t(0);
+    if (op == "||" && left) return uint32_t(1);
     uint32_t right = std::any_cast<uint32_t>(eval(*a.right, c));
+    if (op == "%") {
+        if (!right) {
+            if (c.allowUnresolvedSymbols) return uint32_t(0);
+            throw std::runtime_error("remainder by zero in expression");
+        }
+        return left % right;
+    }
+    if (op == "&") return left & right; if (op == "|") return left | right; if (op == "^") return left ^ right;
+    if (op == "<<" || op == ">>") {
+        if (right >= 32) {
+            if (c.allowUnresolvedSymbols) return uint32_t(0);
+            throw std::runtime_error("shift count exceeds expression width");
+        }
+        return op == "<<" ? left << right : left >> right;
+    }
+    if (op == "==") return uint32_t(left == right); if (op == "!=") return uint32_t(left != right);
+    if (op == "<") return uint32_t(left < right); if (op == "<=") return uint32_t(left <= right);
+    if (op == ">") return uint32_t(left > right); if (op == ">=") return uint32_t(left >= right);
+    if (op == "&&") return uint32_t(left && right); if (op == "||") return uint32_t(left || right);
 
     switch(a.oper.subtype)
     {
@@ -60,7 +82,12 @@ std::any ExpressionEvalVisitor::visit(Binary& a, AsmContext& c)
         case SubType::OPER_SUB: return left - right;
         case SubType::OPER_MUL: return left * right;
         case SubType::OPER_DIV:
-            if (right == 0) throw std::runtime_error("division by zero in expression");
+            if (right == 0) {
+                // A forward symbol is provisionally zero during layout. Check
+                // the divisor again in the mandatory resolved final pass.
+                if (c.allowUnresolvedSymbols) return uint32_t(0);
+                throw std::runtime_error("division by zero in expression");
+            }
             return left / right;
         default: return 0;
     }
@@ -69,6 +96,8 @@ std::any ExpressionEvalVisitor::visit(Binary& a, AsmContext& c)
 std::any ExpressionEvalVisitor::visit(Unary& a, AsmContext& c) 
 {
     uint32_t right = std::any_cast<uint32_t>(eval(*a.right, c));
+    if (a.oper.tokenstr == "~") return ~right;
+    if (a.oper.tokenstr == "!") return uint32_t(!right);
 
     switch(a.oper.subtype)
     {

@@ -1,0 +1,16 @@
+#define SIZE 10
+[ADDRESS 0x2800]
+int main() {
+	
+	for(int i = 0; i < SIZE; i++) {
+
+		if (x[i] > x[i + 1]) {
+			int temp = x[i + 1];
+			x[i + 1] = x[i];
+			x[i] = temp;
+		}
+	}
+	return 0;
+}
+
+uint32[SIZE] x = {250, 50, 35, 60, 10, 200};

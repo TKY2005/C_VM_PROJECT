@@ -91,8 +91,32 @@ void clock_tick(void) {
     }
 }
 
-void clock_shutdown(void) {
+static void clock_platform_shutdown(void) {
     clock_frequency_hz = 0;
     clock_fractional_remainder = 0;
     clock_initialized = 0;
 }
+
+static struct timespec sample_origin;
+
+static int clock_source_init(void) {
+    return clock_gettime(CLOCK_MONOTONIC, &sample_origin);
+}
+
+static int clock_source_read_ns(uint64_t* value) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return -1;
+    *value = (uint64_t)(now.tv_sec - sample_origin.tv_sec) * CLOCK_NANOSECONDS_PER_SECOND;
+    if (now.tv_nsec >= sample_origin.tv_nsec)
+        *value += (uint64_t)(now.tv_nsec - sample_origin.tv_nsec);
+    else
+        *value -= (uint64_t)(sample_origin.tv_nsec - now.tv_nsec);
+    return 0;
+}
+
+static void clock_source_poll_wait(void) {
+    struct timespec remaining = {.tv_sec = 0, .tv_nsec = 1000000};
+    while (nanosleep(&remaining, &remaining) != 0 && errno == EINTR) {}
+}
+
+static void clock_source_shutdown(void) {}

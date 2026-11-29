@@ -5,6 +5,7 @@
 
 #include<ArchInfo.hpp>
 #include<ErrorHandler/ErrorHandler.hpp>
+#include<ISA_encoding_info.h>
 #include<Parser/Parser.hpp>
 #include<Parser/Unicode.hpp>
 #include<Visitors/Visitors.hpp>
@@ -13,94 +14,114 @@ namespace {
 int expectedOperandCount(uint8_t opcode)
 {
     switch (opcode) {
-        case 0xFF:
-        case 0x01:
-        case 0x11:
-        case 0x2E:
-        case 0x2F:
-        case 0x34:
-        case 0x3E:
-        case 0x3F:
-        case 0x40:
-        case 0x41:
-        case 0x42:
-        case 0x43:
-        case 0x44:
-        case 0x45:
-        case 0x46:
-        case 0x47:
-        case 0x4E:
-        case 0x51:
-        case 0x52:
+        case INS_EXT:
+        case INS_NOP:
+        case INS_OUTS:
+        case INS_RET:
+        case INS_END:
+        case INS_OUTSW:
+        case INS_LENW:
+        case INS_CLC:
+        case INS_CLO:
+        case INS_CLZ:
+        case INS_CLN:
+        case INS_CLI:
+        case INS_SLC:
+        case INS_SLO:
+        case INS_SLZ:
+        case INS_SLN:
+        case INS_SLI:
+        case INS_IRET:
+        case INS_HLT:
+        case INS_DBG:
+        case INS_CLRF:
+        case INS_CLP:
+        case INS_SLP:
+        case INS_PSHALL:
+        case INS_POPALL:
             return 0;
 
-        case 0x03:
-        case 0x09:
-        case 0x0B:
-        case 0x0C:
-        case 0x0D:
-        case 0x0F:
-        case 0x10:
-        case 0x13:
-        case 0x14:
-        case 0x15:
-        case 0x16:
-        case 0x17:
-        case 0x18:
-        case 0x19:
-        case 0x1A:
-        case 0x1B:
-        case 0x1C:
-        case 0x1D:
-        case 0x1E:
-        case 0x1F:
-        case 0x20:
-        case 0x21:
-        case 0x22:
-        case 0x23:
-        case 0x24:
-        case 0x25:
-        case 0x29:
-        case 0x2B:
-        case 0x2D:
-        case 0x30:
-        case 0x31:
-        case 0x36:
-        case 0x37:
-        case 0x38:
-        case 0x39:
-        case 0x3A:
-        case 0x3B:
-        case 0x3C:
-        case 0x3D:
-        case 0x48:
-        case 0x49:
-        case 0x4A:
-        case 0x4B:
-        case 0x4C:
-        case 0x4D:
-        case 0x4F:
-        case 0x54:
+        case INS_OUT:
+        case INS_SQRT:
+        case INS_CTI:
+        case INS_INC:
+        case INS_DEC:
+        case INS_LEN:
+        case INS_STR:
+        case INS_INPS:
+        case INS_PUSH:
+        case INS_POP:
+        case INS_CALL:
+        case INS_CALE:
+        case INS_CALNE:
+        case INS_CAL:
+        case INS_CALLE:
+        case INS_CALG:
+        case INS_CALGE:
+        case INS_CALB:
+        case INS_JMP:
+        case INS_JE:
+        case INS_JNE:
+        case INS_JL:
+        case INS_JLE:
+        case INS_JG:
+        case INS_JGE:
+        case INS_JB:
+        case INS_NOT:
+        case INS_NOR:
+        case INS_LOOP:
+        case INS_INT:
+        case INS_OUTC:
+        case INS_JC:
+        case INS_JO:
+        case INS_JNC:
+        case INS_JNO:
+        case INS_CALC:
+        case INS_CALO:
+        case INS_CALNC:
+        case INS_CALNO:
+        case INS_JA:
+        case INS_JAE:
+        case INS_JBE:
+        case INS_CALA:
+        case INS_CALAE:
+        case INS_CALBE:
+        case INS_LIVT:
+        case INS_EXCEP:
+        case INS_CTF:
+        case INS_GETF:
+        case INS_JP:
+        case INS_JNP:
+        case INS_CALP:
+        case INS_CALNP:
+        case INS_PCREQ:
             return 1;
 
-        case 0x02:
-        case 0x04:
-        case 0x05:
-        case 0x06:
-        case 0x07:
-        case 0x08:
-        case 0x0A:
-        case 0x0E:
-        case 0x12:
-        case 0x26:
-        case 0x27:
-        case 0x28:
-        case 0x2A:
-        case 0x2C:
-        case 0x32:
-        case 0x33:
-        case 0x50:
-        case 0x53:
+        case INS_SET:
+        case INS_ADD:
+        case INS_SUB:
+        case INS_MUL:
+        case INS_DIV:
+        case INS_POW:
+        case INS_RND:
+        case INS_LA:
+        case INS_INP:
+        case INS_AND:
+        case INS_OR:
+        case INS_XOR:
+        case INS_NAND:
+        case INS_CMP:
+        case INS_SHL:
+        case INS_SHR:
+        case INS_OUTP:
+        case INS_REM:
+        case INS_MOVSX:
+        case INS_FADD:
+        case INS_FSUB:
+        case INS_FMUL:
+        case INS_FDIV:
+        case INS_FMOD:
+        case INS_FCMP:
             return 2;
         default:
             throw std::runtime_error("instruction opcode has no declared operand count");
@@ -305,6 +326,35 @@ std::any SemanticAnalysisVisitor::visit(Instruction& a, AsmContext& c)
     if (expressionCount > 1) {
         if (!a.operands.empty()) a.location = a.operands.back()->location;
         throw std::runtime_error("the instruction encoding supports at most one immediate expression");
+    }
+    if (a.opcode == INS_CTI || a.opcode == INS_CTF) {
+        if (operandSize(*a.operands[0]) != 4) {
+            a.location = a.operands[0]->location;
+            throw std::runtime_error("cti/ctf requires a writable 32-bit register or dword memory operand");
+        }
+    }
+    if (a.opcode == INS_PCREQ && !dynamic_cast<Register*>(a.operands[0].get()) &&
+        !dynamic_cast<MemExpr*>(a.operands[0].get())) {
+        throw std::runtime_error("pcreq requires a writable register or memory operand");
+    }
+    if (a.opcode == INS_GETF) {
+        if (!dynamic_cast<Register*>(a.operands[0].get()) || operandSize(*a.operands[0]) != 4) {
+            throw std::runtime_error("getf requires a 32-bit register destination");
+        }
+    }
+    if (a.opcode >= INS_FADD && a.opcode <= INS_FCMP) {
+        const int destinationSize = operandSize(*a.operands[0]);
+        const int sourceSize = operandSize(*a.operands[1]);
+        if (destinationSize != 4 || (sourceSize != 0 && sourceSize != 4)) {
+            throw std::runtime_error("floating-point instructions require a 32-bit register/memory first operand and 32-bit source operands");
+        }
+    }
+    if (a.opcode == INS_MOVSX) {
+        const int destinationSize = operandSize(*a.operands[0]);
+        const int sourceSize = operandSize(*a.operands[1]);
+        if ((sourceSize != 1 && sourceSize != 2) || destinationSize <= sourceSize) {
+            throw std::runtime_error("movsx requires byte-to-word/dword or word-to-dword widening with explicit operand sizes");
+        }
     }
     if (a.operands.size() == 2) {
         int destinationSize = operandSize(*a.operands[0]);

@@ -1,0 +1,146 @@
+-- Variable declarations share one leading type and have independent initializers.
+declaration -> type NAME
+variableDeclaration -> type variableDeclarator ("," variableDeclarator)*
+variableDeclarator -> NAME ("=" initializer)?
+variable -> variableDeclaration ";"
+
+parameterList -> fixedParameters ("," variadicParameter)? | variadicParameter
+fixedParameters -> declaration ("," declaration)*
+variadicParameter -> "..." NAME
+definition -> "struct" NAME "{" variable* "}" ";"? | functionPointerDefinition
+functionPointerDefinition -> "funcptr" NAME "->" signatureType "(" signatureParameters? ")" ";"
+signatureParameters -> fixedSignatureParameters ("," "...")? | "..."
+fixedSignatureParameters -> signatureType ("," signatureType)*
+signatureType -> "const"* (TYPE | NAME | "struct" NAME) "const"* typeSuffix
+
+-- Statements
+-- Function attributes and entry/exit rules are defined in frontend.grammar.
+-- __frame_bytes is a reserved immediate expression inside __freestanding asm;
+-- it is resolved from the final compiler-owned local/temporary allocation.
+
+block -> "{" statement* "}"
+statement -> variable | function | definition | operation | block
+           | returnStatement | breakStatement | expressionStatement | assemblyStatement
+assemblyStatement -> "__asm" ("{" assemblyLine* "}" | assemblyLine)
+-- assemblyLine is a preserved physical assembly line. Newlines or repeated __asm
+-- separate instructions; semicolon comments run through the physical line ending.
+-- See ../docs/inline-assembly.md for TKY operands, names and statement-local labels.
+expressionStatement -> expression? ";"
+returnStatement -> "return" expression? ";"
+breakStatement -> "break" ";"
+
+operation -> forOperation | whileOperation | switchBlock | conditional
+conditional -> "if" "(" expression ")" statement ("else" statement)?
+forOperation -> "for" "(" forInitializer? ";" expression? ";" expressionList? ")" statement
+              | "for" "(" expression? ";" expressionList? ")" statement
+forInitializer -> variableDeclaration | expressionList
+whileOperation -> "while" "(" expression ")" statement
+switchBlock -> "switch" "(" expression ")" "{" caseClause* (defaultClause caseClause*)? "}"
+caseClause -> "case" expression ":" statement*
+defaultClause -> "default" ":" statement*
+
+-- Expressions, from lowest to highest precedence
+
+expressionList -> expression ("," expression)*
+expression -> assignment
+assignment -> logicalOr (assignmentOperator assignment)?
+assignmentOperator -> "=" | "+=" | "-=" | "*=" | "/=" | "%="
+                      | "<<=" | ">>=" | "&=" | "^=" | "|="
+logicalOr -> logicalAnd ("||" logicalAnd)*
+logicalAnd -> bitwiseOr ("&&" bitwiseOr)*
+bitwiseOr -> bitwiseXor ("|" bitwiseXor)*
+bitwiseXor -> bitwiseAnd ("^" bitwiseAnd)*
+bitwiseAnd -> equality ("&" equality)*
+equality -> comparison (("==" | "!=") comparison)*
+comparison -> shift (("<" | "<=" | ">" | ">=") shift)*
+shift -> addition (("<<" | ">>") addition)*
+addition -> multiplication (("+" | "-") multiplication)*
+multiplication -> unary (("*" | "/" | "%") unary)*
+unary -> ("+" | "-" | "!" | "~" | "*" | "&" | updateOperator) unary | sizeofExpression | cast | postfix
+sizeofExpression -> "sizeof" unary | "sizeof" "(" type ")"
+-- sizeof returns a uint32 byte count, preserves array bounds and includes string
+-- terminators. Its operand is checked but never evaluated. Void, function
+-- designators and incomplete arrays are invalid; named funcptr types use 4 bytes.
+cast -> "(" type ")" unary
+postfix -> primary postfixSuffix*
+postfixSuffix -> "(" expressionList? ")" | "[" expression "]" | "." NAME | updateOperator
+updateOperator -> "++" | "--"
+primary -> INTEGER | FLOAT | STRING | NAME | "(" expression ")" | inlineArray | structLiteral
+
+-- Bare braces require a declaration, struct assignment, or a typed array argument.
+-- Struct compound literals use (StructType){...}; pointer casts still construct
+-- inline arrays. Raw callback arrays must use a pointer cast.
+-- See frontend.grammar for inlineArray/initializer productions.
+
+-- Tokens
+
+NAME -> /[A-Za-z_][A-Za-z0-9_]*/
+INTEGER -> /[0-9]+/
+FLOAT -> /[0-9]+\.[0-9]+/
+STRING -> /"([^"\\\r\n]|\\["\\nrt0])*"/
+
+-- Match the longest token and give exact reserved words priority over NAME.
+-- Keywords and directives are case-sensitive. Ignore whitespace outside strings.
+-- Before tokenization, preprocessing expands object macros and converts 32-bit
+-- hexadecimal (0x/0X), binary (0b/0B) integers and single-byte character literals
+-- to decimal text. Characters have unsigned byte values, so 'a' becomes 97.
+-- Simple C escapes, octal escapes (up to three digits), and hexadecimal escapes
+-- (backslash-x followed by hex digits) are supported within the range 0..255.
+-- Empty, multiple-byte, malformed and unterminated characters are errors.
+-- Strings and identifiers are preserved; macros do not expand inside quotes.
+-- TYPE_NAME is a NAME that resolves to a visible struct or funcptr type.
+-- A signature can use a NAME before its definition in the same scope. Resolve
+-- those names after collecting type declarations, including names from imports.
+-- EOF is the end of the token stream.
+
+-- Parsing and semantic notes
+
+-- Operator precedence follows C. Simple and compound assignments group right to
+-- left. Other binary operators at the same precedence and postfix chains group
+-- left to right.
+-- "else" binds to the nearest unmatched "if".
+-- A for or while loop takes the single statement immediately after ")" as its body.
+-- A braced block counts as one statement. A bare ";" is an empty statement.
+-- The two-clause TKYC extension for(condition; updates) means
+-- for(; condition; updates). Initializer declarations require three clauses.
+-- Initializers run once; conditions run before each body; updates follow each
+-- completed body. An omitted condition is true. Break skips the updates.
+-- For example, for(int i = 0; s[i]; i++, len++); has an empty body, and the
+-- following return len; runs after the loop.
+-- A struct definition ends at "}" with an optional ";". Each field ends with ";".
+-- Arrays are declared on the type side of the name. char[20] name,
+-- namesetter[256] functable and void*[256] functable have explicit bounds.
+-- An omitted outer bound is inferred per declarator from a nonempty initializer
+-- list, or from a char string including its terminator. This also applies to field
+-- defaults. Inner bounds must be explicit; uninferable stored arrays are errors.
+-- Unsized parameter arrays still decay to pointers.
+-- &p takes the address of p. Address-of accepts addressable objects and functions.
+-- Simple and compound assignments and both forms of increment and decrement
+-- require a writable target.
+-- Type compatibility, conversions, and how string stores work are checked outside
+-- this grammar.
+-- The sample's alternative string placement form, with balanced parentheses, is
+-- char* name2 = ((char*) 0x100) "Marcus";
+-- The placement form is a declaration initializer and requires a pointer cast.
+-- Use one of the two name2 declarations in the sample. Duplicate declarations in
+-- the same scope are checked outside the grammar.
+-- funcptr defines a named pointer type with a return type and ordered parameter
+-- types. For example, funcptr namesetter -> void(person*, char*, uint8, float32);
+-- defines namesetter. Use () for a signature with zero parameters.
+-- A function name used as a value and the address-of form supply the same code
+-- address. For example, setinfo and &setinfo can both initialize a namesetter.
+-- For t of type table*, t.functable accesses the field through t. If the field
+-- is namesetter[256], each indexed element has type namesetter. With that
+-- declaration, assigning strlen to an element fails signature checking.
+-- t.functable[0](Pp, name3, age, score) is a postfix call on an indexed member.
+-- A call through a funcptr uses its declared signature to check arguments and
+-- determine the calling convention's argument and return layouts.
+-- For a char* parameter, name3 and &name3 both supply the start address of the
+-- fixed char array in this sample.
+-- Assigning a function to an ordinary pointer stores only its code address.
+-- A call through an ordinary pointer passes arguments in the usual way and
+-- performs no signature matching. The programmer must supply arguments that
+-- match the actual function. Calling with a mismatched signature is undefined
+-- behavior.
+-- The starter grammar names while and switch without defining their productions.
+-- The rules above use C-style bodies, case/default labels, and break.

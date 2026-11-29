@@ -27,17 +27,17 @@ uint32_t reg_read_dw(union registerfile* regfile, int regcode) {
 }
 
 void reg_reset_arithmetic_flags(union registerfile* regfile) {
-	reg_clear_flags(regfile, FLG_Z | FLG_N | FLG_C | FLG_O);
+	reg_clear_flags(regfile, FLG_Z | FLG_N | FLG_C | FLG_O | FLG_P);
 }
 
 void reg_set_flags(union registerfile* regfile, uint8_t flags) {
-	regfile->flags |= flags;
+	regfile->rflags |= flags;
 }
 void reg_clear_flags(union registerfile* regfile, uint8_t flags) {
-	regfile->flags &= ~flags;
+	regfile->rflags &= ~flags;
 }
 int reg_check_flag(union registerfile* regfile, uint8_t flag) {
-	return regfile->flags & flag;
+	return regfile->rflags & flag;
 }
 
 int reg_get_index(const char* reg) {
@@ -55,6 +55,7 @@ int reg_get_index(const char* reg) {
 	else if (strcmp("ds", regname) == 0) return REG_DS_IDX * 4;
 	else if (strcmp("ivtr", regname) == 0) return REG_IVTR_IDX * 4;
 	else if (strcmp("expr", regname) == 0) return REG_EXPR_IDX * 4;
+	else if (strcmp("pcexcep", regname) == 0) return REG_PCEXCEP_IDX * 4;
 
 	else {
 		if (strlen(regname) == 3) {
@@ -93,13 +94,20 @@ char* display_registers(union registerfile* regfile) {
 		}
 		else strbuilder_appendf(regs, "E%cX: 0x%08X  ", toupper(reglist[i][0]) ,regfile->dw[i]);
 	}
-	strbuilder_appendf(regs, "FLAGS: Z = %d N = %d C = %d O = %d I = %d T = %d",
-	((regfile->flags & FLG_Z) != 0) ? 1 : 0,
-	((regfile->flags & FLG_N) != 0) ? 1 : 0,
-	((regfile->flags & FLG_C) != 0) ? 1 : 0,
-	((regfile->flags & FLG_O) != 0) ? 1 : 0,
-	((regfile->flags & FLG_I) != 0) ? 1 : 0,
-	((regfile->flags & FLG_T) != 0) ? 1 : 0);
+	strbuilder_appendf(regs, "FLAGS: Z = %d N = %d C = %d O = %d I = %d T = %d P = %d",
+	((regfile->rflags & FLG_Z) != 0) ? 1 : 0,
+	((regfile->rflags & FLG_N) != 0) ? 1 : 0,
+	((regfile->rflags & FLG_C) != 0) ? 1 : 0,
+	((regfile->rflags & FLG_O) != 0) ? 1 : 0,
+	((regfile->rflags & FLG_I) != 0) ? 1 : 0,
+	((regfile->rflags & FLG_T) != 0) ? 1 : 0,
+    ((regfile->rflags & FLG_P) != 0) ? 1 : 0);
+    strbuilder_appendf(regs, "\nFFLAGS: INVALID = %d DIVZERO = %d OVERFLOW = %d UNDERFLOW = %d INEXACT = %d",
+        (regfile->fflags & FFLG_INVALID) != 0,
+        (regfile->fflags & FFLG_DIVZERO) != 0,
+        (regfile->fflags & FFLG_OVERFLOW) != 0,
+        (regfile->fflags & FFLG_UNDERFLOW) != 0,
+        (regfile->fflags & FFLG_INEXACT) != 0);
 	char* result = (char*) malloc(strbuilder_size(regs) + 1);
 	if (result != NULL) memcpy(result, strbuilder_getstr(regs), strbuilder_size(regs) + 1);
 	strbuilder_free(regs);

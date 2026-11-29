@@ -1,0 +1,20 @@
+struct numbers {
+	int8 x, y, z;
+	int16 i, k, j;
+}
+
+int32 main() {
+	numbers* n = 0x450;
+	setn(n, (int32*) {10, 20, 30, 40, 50, 60});
+	return 0;
+}
+
+void setn(numbers* n, int32[6] numbers) {
+	n.x = (int8) numbers[0];
+	n.y = (int8) numbers[1];
+	n.z = (int8) numbers[2];
+
+	n.i = (int16) numbers[3];
+	n.j = (int16) numbers[4];
+	n.k = (int16) numbers[5];
+}

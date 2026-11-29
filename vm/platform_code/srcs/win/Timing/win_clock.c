@@ -107,7 +107,7 @@ void clock_tick(void) {
     }
 }
 
-void clock_shutdown(void) {
+static void clock_platform_shutdown(void) {
     if (clock_waitable_timer != NULL) {
         CloseHandle(clock_waitable_timer);
         clock_waitable_timer = NULL;
@@ -115,4 +115,46 @@ void clock_shutdown(void) {
     clock_frequency_hz = 0;
     clock_fractional_remainder = 0;
     clock_initialized = 0;
+}
+
+// The sampler owns a separate waitable timer; CPU pacing never shares its handle.
+static HANDLE sample_waitable_timer;
+static uint64_t sample_counter_frequency;
+static uint64_t sample_counter_origin;
+
+static int clock_source_init(void) {
+    LARGE_INTEGER frequency, origin;
+    if (!QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0 ||
+        !QueryPerformanceCounter(&origin)) return -1;
+    sample_counter_frequency = (uint64_t)frequency.QuadPart;
+    sample_counter_origin = (uint64_t)origin.QuadPart;
+    sample_waitable_timer = CreateWaitableTimerExW(NULL, NULL,
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_MODIFY_STATE | SYNCHRONIZE);
+    if (sample_waitable_timer == NULL)
+        sample_waitable_timer = CreateWaitableTimerExW(NULL, NULL, 0, TIMER_MODIFY_STATE | SYNCHRONIZE);
+    return sample_waitable_timer == NULL ? -1 : 0;
+}
+
+static int clock_source_read_ns(uint64_t* value) {
+    LARGE_INTEGER counter;
+    if (!QueryPerformanceCounter(&counter)) return -1;
+    uint64_t elapsed = (uint64_t)counter.QuadPart - sample_counter_origin;
+    *value = (elapsed / sample_counter_frequency) * UINT64_C(1000000000) +
+        (uint64_t)((long double)(elapsed % sample_counter_frequency) *
+            1000000000.0L / sample_counter_frequency);
+    return 0;
+}
+
+static void clock_source_poll_wait(void) {
+    LARGE_INTEGER due_time;
+    due_time.QuadPart = -10000; // Relative 1 ms, in 100 ns units.
+    if (SetWaitableTimer(sample_waitable_timer, &due_time, 0, NULL, NULL, FALSE))
+        WaitForSingleObject(sample_waitable_timer, 10);
+    else
+        Sleep(1);
+}
+
+static void clock_source_shutdown(void) {
+    if (sample_waitable_timer != NULL) CloseHandle(sample_waitable_timer);
+    sample_waitable_timer = NULL;
 }

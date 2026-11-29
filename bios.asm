@@ -5,7 +5,6 @@ section BIOS_START
 define BOOTLOADER_ADDR 0x2800
 define IVT_ADDR 0x1000
 define KB_BUFF_ADDR 0x800
-define TEXT_BUFF_ADDR 0x19000
 
 define FB_ADDR 0xf9d10000
 
@@ -13,8 +12,8 @@ define FONT_WIDTH 8
 define FONT_HEIGHT 16
 
 define COLOR_WHITE	0xffffffff
-define COLOR_GREEN 	0x00ff00ff
 define COLOR_RED 	0xff0000ff
+define COLOR_GREEN 	0x00ff00ff
 define COLOR_BLUE	0x0000ffff
 define COLOR_BLACK	0x00000000
 
@@ -34,15 +33,16 @@ define MUTABLE_DATA_BASE 0x00
 ; BIOS keyboard buffer: 0x800 => 0x9ff (512 Bytes)
 ; BIOS IVT setup: 0x1000 => 0x1400 (1 KB)
 ; Bootloader code: 0x2800 => 0x127ff (64 KB)
-; BIOS text buffer: 0x19000 => 0x9311f (500 KB)
 
-; BIOS MUTABLE DATA MAP (base at 0x00):
-; timer ticks: base + 0x00 (4 bytes)
-; Cursor X: timer ticks + 0x04 (4 bytes)
-; Cursor Y: Cursor X + 0x04 (4 bytes)
-; Display width: Cursor Y + 0x04 (4 bytes)
-; Display height: Display width + 0x04 (4 bytes)
-; Keyboard buffer: Display height + 0x04 (512 bytes)
+; BIOS MUTABLE DATA MAP (RAM, starting at 0x00):
+; timer ticks: 0x00 (4 bytes)
+; Cursor X: 0x04 (4 bytes)
+; Cursor Y: 0x08 (4 bytes)
+; Display width: 0x0c (4 bytes)
+; Display height: 0x10 (4 bytes)
+; Keyboard buffer: 0x14 (512 bytes)
+; BIOS active timers: 0x214 (10 entries * 8 bytes = 80 bytes)
+; Timer index: 0x264 (4 bytes)
 
 ; Other memory regions
 ; MMIO space: 0xf9c10000 => 0xf9d0ffff (1 MB)
@@ -52,7 +52,7 @@ section BIOS_CODE
 	.bios_entry
 		cli
 		; global stack: 0x400 => 0x800 1K
-		mov	bp, stack_base_addr
+		mov	bp, stack_bound_addr
 		mov	sp, bp
 		add	sp, stack_len
 
@@ -67,9 +67,6 @@ section BIOS_CODE
 		mov	ecx, dword[screen_height_ptr]
 		mov	dword[ecx], bx
 
-
-		mov dword[0x300], 0
-		mov dword[0x300 - 4], 0
 
 		; String drawing uses EEX as the background color.
 		mov	eex, COLOR_BLACK
@@ -675,7 +672,7 @@ section BIOS_INTERRUPTS
 			dbg
 			ext
 		.exp_invop
-			mov	bp, stack_base_addr
+			mov	bp, stack_bound_addr
 			mov	sp, bp
 			add	sp, stack_len
 
@@ -907,19 +904,69 @@ section BIOS_INTERRUPTS
 		.test_table_len defb ($ - test_table) / 4
 		.test_msg defb "Interrupt initiated", 0xa, 0
 
+	section BIOS_TIMING
+
+		cmp	ah, byte[timing_table_len]
+		jae	invalid_interrupt_routine
+		push	efx
+		mov	efx, ah
+		call	[timing_table + efx * 4]
+		pop	efx
+		iret
+
+		.systime
+			; returns the number of ticks
+			mov	edx, dword[timer_ticks]
+			mov	edx, dword[edx]
+			ret
+
+		.settimer
+			; defines a oneshot timer
+			; edx: interval in ms
+			; si: pointer to the function to be executed
+			; on success: places a pointer to the created timer object in edx
+			; on failure: places 0 in edx
+			push	ebx
+			push	eax
+			mov	ebx, [timer_index_addr]
+			mov	eax, ebx
+			mul	ebx, 8
+
+			cmp	ebx, timer_slots_size + 0 ; + 0 prevents the VM from dereferencing the symbol
+			jae	settimer_fail
+
+			mov	[active_timers_addr + ebx], edx
+			mov	[active_timers_addr + ebx + 4], si
+			inc	eax
+			mov	[timer_index_addr], eax
+
+			la	edx, active_timers_addr
+			add	edx, ebx
+
+			jmp	settimer_done
+
+			.settimer_fail
+				xor	edx, edx
+			.settimer_done
+				pop	eax
+				pop	ebx
+				ret	
+
+		.timing_table defdw systime, settimer
+		.timing_table_len defb ($ - timing_table) / 4
+
 	section BIOS_TIMER
 
 		.tick_handler
-			
 			push	eax
+			push	ebx
 			mov	eax, dword[timer_ticks]
 			add	[eax], 1
 
+			; Restore in reverse push order: interrupted drawing uses both registers.
+			pop	ebx
 			pop	eax
 			iret
-
-		.timer_table defdw tick_handler
-		.timer_table_len defb ($ - timer_table) / 4	
 	
 	.invalid_interrupt_routine
 		push	si
@@ -933,7 +980,7 @@ section BIOS_INTERRUPTS
 		BIOS_IO, 		; 0x01 => BIOS IO services
 		BIOS_DISK, 		; 0x02 => BIOS DISK services
 		BIOS_TEST,	   	; 0x03 => Testing interrupt
-		0,	   ; 0x04		
+		BIOS_TIMING,	   	; 0x04 => BIOS timing services
 		0,	   ; 0x05
 		0,	   ; 0x06
 		0,	   ; 0x07
@@ -1191,13 +1238,31 @@ section BIOS_INTERRUPTS
 
 
 section BIOS_MUTABLE_DATA
-	; These ROM symbols hold pointers to writable, reserved RAM slots.
-	.timer_ticks defdw MUTABLE_DATA_BASE
-	.x_cursor_ptr defdw 1 * 4
-	.y_cursor_ptr defdw 2 * 4
-	.screen_width_ptr defdw 3 * 4
-	.screen_height_ptr defdw 4 * 4
-	.keybrd_buff defdw 5 * 4
+	; These ROM symbols hold pointers to writable RAM slots. Each RAM address
+	; follows the size of the preceding slot; ROM label addresses are unrelated.
+	.kb_buffer_size equ 512
+	.timer_slots_size equ 10 * 8
+	.timer_ticks_addr equ MUTABLE_DATA_BASE
+	.x_cursor_addr equ timer_ticks_addr + 4
+	.y_cursor_addr equ x_cursor_addr + 4
+	.screen_width_addr equ y_cursor_addr + 4
+	.screen_height_addr equ screen_width_addr + 4
+	.keybrd_buff_addr equ screen_height_addr + 4
+	.active_timers_addr equ keybrd_buff_addr + kb_buffer_size
+	.timer_index_addr equ active_timers_addr + timer_slots_size
+
+	.timer_ticks defdw timer_ticks_addr
+	.x_cursor_ptr defdw x_cursor_addr
+	.y_cursor_ptr defdw y_cursor_addr
+	.screen_width_ptr defdw screen_width_addr
+	.screen_height_ptr defdw screen_height_addr
+
+	.keybrd_buff defdw keybrd_buff_addr
+	.keybrd_buff_len defw kb_buffer_size
+
+	.active_timers defdw active_timers_addr
+	.active_timers_len defw timer_slots_size
+	.timer_index defdw timer_index_addr
 
 section BIOS_DATA
 
@@ -1207,16 +1272,13 @@ section BIOS_DATA
 	.load_finish defb "Done!", 0
 	.halt defb "CPU Halted", 0
 
-	.stack_base_addr defdw 0x400
+	.stack_bound_addr defdw 0x400
 	.stack_len defdw 0x400
 
 	
 	.kb_head defdw KB_BUFF_ADDR
 	.kb_tail defdw kb_head
-	.kb_buff_len defw 512 
-
-	.text_buff_ptr defdw TEXT_BUFF_ADDR
-	.text_buff_len defdw 500 * 500 * 2
+	.kb_buff_len defw 512
 
 	section BIOS_CHAR_LOOKUP
 		

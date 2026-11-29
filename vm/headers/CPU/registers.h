@@ -13,7 +13,8 @@
 #define REG_SS_IDX 12
 #define REG_DS_IDX 13
 #define REG_IVTR_IDX 14
-#define REG_EXPR_IDX 15
+#define REG_PCEXCEP_IDX 15
+#define REG_EXPR_IDX 16
 
 #define FLG_Z (1 << 0)
 #define FLG_N (1 << 1)
@@ -21,15 +22,25 @@
 #define FLG_O (1 << 3)
 #define FLG_I (1 << 4)
 #define FLG_T (1 << 5)
+#define FLG_P (1 << 6)
 
+#define FFLG_INVALID   (1 << 0)
+#define FFLG_DIVZERO   (1 << 1)
+#define FFLG_OVERFLOW  (1 << 2)
+#define FFLG_UNDERFLOW (1 << 3)
+#define FFLG_INEXACT   (1 << 4)
+#define FFLG_ALL (FFLG_INVALID | FFLG_DIVZERO | FFLG_OVERFLOW | FFLG_UNDERFLOW | FFLG_INEXACT)
 
-static char* reglist[] = {"a", "b", "c", "d", "e", "f", "PC", "SI", "DI", "SP", "BP", "CS", "SS", "DS", "IVTR", "EXPR"};
+static char* reglist[] = {
+	"a", "b", "c", "d", "e", "f", "PC", "SI", "DI", "SP", "BP", "CS", "SS", "DS", "IVTR", "PCEXCEP", "EXPR"};
 
 union registerfile {
 	
-	uint8_t b[61]; // total byte size: 24 + 36 + 1 = 61
-	uint16_t w[30]; // total word size = 61 // 2 = 30
-	uint32_t dw[15]; // total dword size = 30 // 2 = 15
+	// Bytes 0..59: existing dword registers, 60: EXPREG, 61: rflags,
+    // 62: fflags, 63: padding, 64..67: PCEXCEP.
+    uint8_t b[68];
+    uint16_t w[34];
+    uint32_t dw[17];
 
 	struct {
 		// GPRs
@@ -82,12 +93,15 @@ union registerfile {
 		uint32_t PC, SI, DI, SP, BP, CS, SS, DS;
 		// size: 4 bytes
 		uint32_t IVTR;
+		// Most recent exception's opcode address; preserve existing status offsets.
+		uint32_t PCEXCEP;
 		// size: 1 byte
 		uint8_t EXPREG;
 
-		// TOTAL: 24 + 32 + 4 + 1 = 61
-		uint8_t flags;
-	};	
+		// Status bytes follow the 60-byte dword-register area and EXPREG
+		uint8_t rflags;
+		uint8_t fflags;
+	};
 };
 
 // These functions take the index of the corresponding word index, not the byte index

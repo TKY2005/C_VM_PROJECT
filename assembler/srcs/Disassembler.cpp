@@ -141,9 +141,10 @@ bool isValueType(uint8_t type)
 
 bool isSingleOperand(uint8_t opcode)
 {
-    return opcode == INS_OUT || opcode == INS_SQRT || opcode == INS_INC ||
-        opcode == INS_DEC || opcode == INS_PUSH || opcode == INS_POP ||
-        opcode == INS_LOOP ||
+    return opcode == INS_OUT || opcode == INS_SQRT || opcode == INS_CTI || opcode == INS_CTF ||
+        opcode == INS_INC || opcode == INS_DEC || opcode == INS_LEN ||
+        opcode == INS_STR || opcode == INS_INPS || opcode == INS_PUSH ||
+        opcode == INS_POP || opcode == INS_LOOP ||
         (opcode >= INS_CALL && opcode <= INS_CALB) ||
         (opcode >= INS_JMP && opcode <= INS_JB) ||
         opcode == INS_NOT || opcode == INS_LOOP || opcode == INS_INT ||
@@ -151,16 +152,17 @@ bool isSingleOperand(uint8_t opcode)
         (opcode >= INS_CALC && opcode <= INS_CALNO) ||
         (opcode >= INS_JA && opcode <= INS_JBE) ||
         (opcode >= INS_CALA && opcode <= INS_CALBE) ||
-        opcode == INS_LIVT;
+        (opcode >= INS_JP && opcode <= INS_CALNP) ||
+        opcode == INS_LIVT || opcode == INS_EXCEP || opcode == INS_GETF || opcode == INS_PCREQ;
 }
 
 bool isOperandless(uint8_t opcode)
 {
     return opcode == INS_NOP || opcode == INS_RET || opcode == INS_END ||
-        opcode == INS_EXT || opcode == INS_IRET || opcode == INS_LEN ||
-        opcode == INS_STR || opcode == INS_OUTS || opcode == INS_INP ||
-        opcode == INS_INPS || opcode == INS_OUTSW || opcode == INS_LENW ||
-        (opcode >= INS_CLC && opcode <= INS_SLI) || opcode == INS_HLT;
+        opcode == INS_EXT || opcode == INS_OUTS || opcode == INS_OUTSW ||
+        opcode == INS_LENW || opcode == INS_IRET || opcode == INS_HLT ||
+        opcode == INS_DBG || opcode == INS_CLRF || (opcode >= INS_CLC && opcode <= INS_SLI)
+        || opcode == INS_CLP || opcode == INS_SLP || opcode == INS_PSHALL || opcode == INS_POPALL;
 }
 
 bool isUnconditionalTerminator(uint8_t opcode)
@@ -195,7 +197,8 @@ bool hasControlTarget(uint8_t opcode)
         (opcode >= INS_JC && opcode <= INS_JNO) ||
         (opcode >= INS_CALC && opcode <= INS_CALNO) ||
         (opcode >= INS_JA && opcode <= INS_JBE) ||
-        (opcode >= INS_CALA && opcode <= INS_CALBE);
+        (opcode >= INS_CALA && opcode <= INS_CALBE) ||
+        (opcode >= INS_JP && opcode <= INS_CALNP);
 }
 
 bool decodeInstruction(

@@ -1,0 +1,59 @@
+-- Completion of the supplied compgram.grammar, inferred from the examples.
+-- The supplied expression and statement rules remain authoritative below these
+-- missing declarations. See ../README.md for semantic and layout policies.
+
+program -> (import | directive | definition | variable | function | assemblyStatement)* EOF
+import -> "import" STRING ";"?
+directive -> "[" "SECTION" STRING "]"
+           | "[" "ADDRESS" expression "]"
+           | "[" "ALIGN" (expression | "NONE") "]"
+
+declaration -> type NAME
+variableDeclaration -> type variableDeclarator ("," variableDeclarator)*
+variableDeclarator -> NAME ("=" initializer)?
+variable -> variableDeclaration ";"
+function -> functionAttribute? declaration "(" parameterList? ")" block
+functionAttribute -> "__interrupt" | "__freestanding"
+-- __interrupt requires void() and uses generated BP/local storage and IRET;
+-- working-register preservation belongs to the programmer.
+-- __freestanding emits no prologue/epilogue and forbids C return statements.
+-- All reachable paths must supply an assembly exit or remain in a loop.
+parameterList -> fixedParameters ("," variadicParameter)? | variadicParameter
+fixedParameters -> declaration ("," declaration)*
+variadicParameter -> "..." NAME
+-- A single named tail must be last. Its body-visible type is uint32*.
+-- Calls pass fixed arguments followed by zero or more scalar/pointer values.
+-- All variable declarators share the complete leading type, including suffixes.
+-- Applies to globals, locals, struct fields, and for-initializer declarations.
+
+type -> "const"* (TYPE | TYPE_NAME | "struct" NAME) "const"* typeSuffix
+signatureType -> "const"* (TYPE | NAME | "struct" NAME) "const"* typeSuffix
+typeSuffix -> ("*" "const"* | "[" integerConstantExpression? "]" "const"*)*
+integerConstantExpression -> expression
+
+initializer -> expression | pointerCastExpression STRING
+inlineArray -> "{" (initializerEntry ("," initializerEntry)* ","?)? "}"
+initializerEntry -> (designator+ "=")? initializer
+designator -> "." NAME | "[" integerConstantExpression "]"
+structLiteral -> "(" type ")" inlineArray
+pointerCastExpression -> expression
+-- Restriction: pointerCastExpression must be a pointer cast, possibly grouped.
+-- An explicit bound is evaluated as a positive 32-bit constant. Stored arrays can
+-- infer an omitted outer bound from a nonempty initializer list, or a char string
+-- including its terminator. Inner bounds remain explicit; uninferable storage fails.
+-- Signature arrays decay to pointers for the ABI, but retain their declared bounds
+-- as context for inline array arguments. A missing bound is inferred from elements.
+-- Untyped brace arguments require an array/element-pointer signature parameter.
+-- Raw callbacks require explicit pointer casts, e.g. (int8*){50, 60, 70}.
+-- A matching typed pointer cast retains the signature bound; incompatible element
+-- pointer types fail signature matching. Omitted elements are zero/default initialized.
+-- Inline arrays occupy fixed caller-frame storage, and calls pass only their pointer.
+-- Struct types in structLiteral create writable compound objects, not pointer casts.
+-- Struct literals accept postfix suffixes. File-scope objects have static storage;
+-- automatic literals use fixed per-call frame storage and initialize on evaluation.
+-- TKYC also permits bare lists on the right of simple struct assignments; strict
+-- C requires a structLiteral there. The target is evaluated once before the RHS.
+-- Aggregate lists support brace elision, chained member/index designators, and
+-- subsequent positional values. Later initializers replace earlier subobjects.
+
+-- Remaining productions: see compgram.grammar in this directory.

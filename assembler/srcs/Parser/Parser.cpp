@@ -286,31 +286,35 @@ std::unique_ptr<ParseObject> Parser::memexpr() {
 
 
 std::unique_ptr<ParseObject> Parser::expression() {
-    return addition();
+    return binaryExpression(1);
 }
-
-std::unique_ptr<ParseObject> Parser::addition() {
-    std::unique_ptr<ParseObject> expr = multiplication();
-
-    while (matchSubTypeAndAdvance({SubType::OPER_ADD, SubType::OPER_SUB})) {
-        Token oper = previous();
-        std::unique_ptr<ParseObject> right = multiplication();
-        expr = std::unique_ptr<ParseObject>(new Binary(std::move(expr), oper, std::move(right))); 
-    }
-    return expr;
-}
-
-std::unique_ptr<ParseObject> Parser::multiplication() {
-    std::unique_ptr<ParseObject> expr = unary();
-    while (matchSubTypeAndAdvance({SubType::OPER_MUL, SubType::OPER_DIV})) {
-        Token oper = previous();
-        std::unique_ptr<ParseObject> right = unary();
+std::unique_ptr<ParseObject> Parser::binaryExpression(int minimumPrecedence) {
+    auto expr = unary();
+    const auto precedence = [](const std::string& op) {
+        if (op == "||") return 1;
+        if (op == "&&") return 2;
+        if (op == "|") return 3;
+        if (op == "^") return 4;
+        if (op == "&") return 5;
+        if (op == "==" || op == "!=") return 6;
+        if (op == "<" || op == "<=" || op == ">" || op == ">=") return 7;
+        if (op == "<<" || op == ">>") return 8;
+        if (op == "+" || op == "-") return 9;
+        if (op == "*" || op == "/" || op == "%") return 10;
+        return 0;
+    };
+    while (current().maintype == MainType::OPER && precedence(current().tokenstr) >= minimumPrecedence) {
+        Token oper = current(); advance();
+        auto right = binaryExpression(precedence(oper.tokenstr) + 1);
         expr = std::unique_ptr<ParseObject>(new Binary(std::move(expr), oper, std::move(right)));
     }
     return expr;
 }
 
 std::unique_ptr<ParseObject> Parser::unary() {
+    if (current().maintype == MainType::OPER && (current().tokenstr == "~" || current().tokenstr == "!")) {
+        Token oper = current(); advance(); return std::unique_ptr<ParseObject>(new Unary(oper, unary()));
+    }
     if (matchSubTypeAndAdvance({SubType::OPER_ADD, SubType::OPER_SUB})) {
         Token oper = previous();
         std::unique_ptr<ParseObject> right = unary();

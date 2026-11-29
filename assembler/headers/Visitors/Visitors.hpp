@@ -272,6 +272,7 @@ class CodeGenerationVisitor : public NodeVisitor {
     private:
     ExpressionEvalVisitor evaluator;
     std::map<const ParseObject*, size_t> addressIndices;
+    std::map<uint32_t, uint64_t> outputRanges; // Nonempty, disjoint emitted intervals.
 
     uint32_t nextAddress(ParseObject& a, AsmContext& c);
     uint32_t nextLength(ParseObject& a, AsmContext& c);

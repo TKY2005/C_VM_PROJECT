@@ -98,6 +98,25 @@
     X(DBG, 0x52, _dbg) \
     X(REM, 0x53, _rem) \
     X(EXCEP, 0x54, _excep) \
+    X(MOVSX, 0x55, _movsx) \
+    X(CTF, 0x56, _ctf) \
+    X(FADD, 0x57, _fadd) \
+    X(FSUB, 0x58, _fsub) \
+    X(FMUL, 0x59, _fmul) \
+    X(FDIV, 0x5A, _fdiv) \
+    X(FMOD, 0x5B, _fmod) \
+    X(FCMP, 0x5C, _fcmp) \
+    X(GETF, 0x5D, _getf) \
+    X(CLRF, 0x5E, _clrf) \
+    X(JP, 0x5F, _jp) \
+    X(JNP, 0x60, _jnp) \
+    X(CALP, 0x61, _calp) \
+    X(CALNP, 0x62, _calnp) \
+    X(CLP, 0x63, _clp) \
+    X(SLP, 0x64, _slp) \
+    X(PSHALL, 0x65, _pshall) \
+    X(POPALL, 0x66, _popall) \
+    X(PCREQ, 0x67, _pcreq) \
 
 
 #define X(mnemonic, opcode, funcname) INS_##mnemonic = opcode,

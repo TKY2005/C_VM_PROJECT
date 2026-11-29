@@ -1,6 +1,7 @@
 /bin
 emu
 tkyc
+tkasm
 *.exe
 *.tky
 *.asm
@@ -10,3 +11,11 @@ tkyc
 *.txt
 /logs
 /documentation
+/compiler/tests
+/compiler/examples
+/compiler/docs
+/compiler/benchmarks
+/comp_progs/tests
+/compiler/lsp/tests
+/vm/docs
+/vm/tests

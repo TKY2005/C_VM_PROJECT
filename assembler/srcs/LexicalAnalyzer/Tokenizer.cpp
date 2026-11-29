@@ -89,6 +89,10 @@ vector<Token> Tokenizer::tokenize(string source) {
 
         else if (Lexer::isOperator(cur)) {
             consume();
+            if ((cur == '<' && (getCurChar() == '<' || getCurChar() == '=')) ||
+                (cur == '>' && (getCurChar() == '>' || getCurChar() == '=')) ||
+                ((cur == '=' || cur == '!') && getCurChar() == '=') ||
+                (cur == '&' && getCurChar() == '&') || (cur == '|' && getCurChar() == '|')) consume();
             SubType s = Lexer::decideSubType(current, MainType::OPER);
             toklist.emplace_back(current, MainType::OPER, s, row, colstart);
         }

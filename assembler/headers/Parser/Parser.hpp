@@ -53,8 +53,7 @@ class Parser {
     std::unique_ptr<ParseObject> memexpr();
 
     std::unique_ptr<ParseObject> expression();
-    std::unique_ptr<ParseObject> addition();
-    std::unique_ptr<ParseObject> multiplication();
+    std::unique_ptr<ParseObject> binaryExpression(int minimumPrecedence);
     std::unique_ptr<ParseObject> unary();
     std::unique_ptr<ParseObject> primary();
     [[noreturn]] void parseError(const std::string& message);

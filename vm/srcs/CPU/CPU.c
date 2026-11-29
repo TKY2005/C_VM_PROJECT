@@ -13,6 +13,23 @@
 #include<stdlib.h>
 #include<stdint.h>
 #include<stdbool.h>
+#include<string.h>
+#include<float.h>
+#include<fenv.h>
+#include<math.h>
+#include<errno.h>
+#if defined(__SSE__)
+#include<xmmintrin.h>
+#endif
+
+_Static_assert(sizeof(float) == sizeof(uint32_t) && FLT_RADIX == 2 &&
+    FLT_MANT_DIG == 24 && FLT_MIN_EXP == -125 && FLT_MAX_EXP == 128,
+    "TKY floating-point instructions require an IEEE 754 binary32 host float");
+
+_Static_assert(offsetof(union registerfile, EXPREG) == 64 &&
+    offsetof(union registerfile, rflags) == 65 && offsetof(union registerfile, fflags) == 66 &&
+    offsetof(union registerfile, PCEXCEP) == 60,
+    "Status registers must follow the existing dword register layout");
 
 CPU* CPU_init(union registerfile* regfile, instruction* ins_set) {
     CPU* cpu = malloc(sizeof(CPU));
@@ -22,18 +39,22 @@ CPU* CPU_init(union registerfile* regfile, instruction* ins_set) {
     else cpu->registers = regfile;
 
     cpu->state = calloc(1, sizeof(CPU_STATE));
+    atomic_init(&cpu->state->CPU_HALTED, 0);
 
     cpu->instruction_set = ins_set;
+    cpu->current_instruction_pc = 0;
     atomic_init(&cpu->cycles_count, 0);
 
     return cpu;
 }
 
 void CPU_reset_state(CPU* cpu) {
+    cpu->current_instruction_pc = 0;
     free(cpu->registers);
     free(cpu->state);
     cpu->registers = calloc(1, sizeof(union registerfile));
     cpu->state = calloc(1, sizeof(CPU_STATE));
+    atomic_init(&cpu->state->CPU_HALTED, 0);
 }
 
 void CPU_destroy(CPU* cpu) {
@@ -47,10 +68,8 @@ void CPU_destroy(CPU* cpu) {
 
 int CPU_run(CPU* cpu, memory* mem) {
     atomic_store(&cpu->cycles_count, 0);
-    atomic_store(&cpu->saved_cycles, 0);
     clock_reset();
-    timer_thread = clock_timer_start(vm_conf.timer_interval);
-    if (timer_thread == NULL) return CPU_EXEC_FAILURE;
+    if (clock_timer_start(vm_conf.timer_interval) == NULL) return CPU_EXEC_FAILURE;
 
 
     while (cpu->state->CPU_RUNNING && !cpu->state->CPU_HALTED) {
@@ -85,14 +104,12 @@ int CPU_run(CPU* cpu, memory* mem) {
         }
     }
 
-    // since the timer is based on CPU cycles. we have to simulate CPU cycles to prevent the timer from freezing
+    // Eligible hardware interrupts clear CPU_HALTED in ic_interrupt_enqueue.
+    // Waiting consumes no guest cycles and leaves wake eligibility to the IC.
     if (cpu->state->CPU_HALTED) {
-        cpu->saved_cycles = atomic_load(&cpu->cycles_count);
-        while (cpu->state->CPU_HALTED) {
-            clock_tick();
-            atomic_fetch_add(&cpu->cycles_count, 1);
-        }
-        cpu->cycles_count = atomic_load(&cpu->saved_cycles);
+        while (cpu->state->CPU_HALTED) {}
+        // Halted wall time must not become a CPU pacing catch-up burst.
+        clock_reset();
         goto interrupt_handler;
     }
     
@@ -102,9 +119,8 @@ int CPU_run(CPU* cpu, memory* mem) {
 }
 
 void CPU_exec_ins(CPU* cpu, memory* mem, uint8_t opcode) {
-    
+    cpu->current_instruction_pc = cpu->registers->PC;
     instruction ins = cpu->instruction_set[opcode];
-
     if (ins == NULL) {
         CPU_exception(cpu, mem, CPU_EXCEPTION_INVOP);
         CPU_step(cpu);
@@ -235,19 +251,20 @@ int CPU_interrupt(CPU* cpu, memory* mem, uint8_t icode) {
 }
 
 int CPU_exception(CPU* cpu, memory* mem, uint8_t expcode) {
+    cpu->registers->PCEXCEP = cpu->current_instruction_pc;
     cpu->registers->EXPREG = expcode;
     CPU_interrupt(cpu, mem, CPU_EXCEPTION_HANDLER_IDX);
 }
 
 int CPU_push_flags(CPU* cpu, memory* mem) {
-    CPU_stack_push(cpu, mem, cpu->registers->flags);
+    CPU_stack_push(cpu, mem, cpu->registers->rflags);
 }
 
 int CPU_pop_flags(CPU* cpu, memory* mem) {
     uint32_t x = 0;
     CPU_stack_pop(cpu, mem, &x);
 
-    cpu->registers->flags = (uint8_t) x;
+    cpu->registers->rflags = (uint8_t) x;
 }
 
 int CPU_check_lh_8bit(REG_SELECT* reg, uint8_t operselect) {
@@ -284,13 +301,51 @@ void CPU_jump_addr(CPU* cpu, uint32_t jmpaddr) {
     cpu->registers->PC = jmpaddr - 1; // sub 1 because the PC is auto incremented after each instruction
 }
 
+int CPU_branch_condition(CPU* cpu, branch_condition condition) {
+    int z = reg_check_flag(cpu->registers, FLG_Z) != 0;
+    int n = reg_check_flag(cpu->registers, FLG_N) != 0;
+    int c = reg_check_flag(cpu->registers, FLG_C) != 0;
+    int o = reg_check_flag(cpu->registers, FLG_O) != 0;
+    switch (condition) {
+        case BRANCH_ALWAYS: return 1;
+        case BRANCH_EQUAL: return z;
+        case BRANCH_NOT_EQUAL: return !z;
+        case BRANCH_LESS: return n != o;
+        case BRANCH_LESS_EQUAL: return z || (n != o);
+        case BRANCH_GREATER: return !z && (n == o);
+        case BRANCH_GREATER_EQUAL: return n == o;
+        case BRANCH_BELOW:
+        case BRANCH_CARRY: return c;
+        case BRANCH_NOT_CARRY: return !c;
+        case BRANCH_OVERFLOW: return o;
+        case BRANCH_NOT_OVERFLOW: return !o;
+        case BRANCH_ABOVE: return !c && !z;
+        case BRANCH_ABOVE_EQUAL: return !c;
+        case BRANCH_BELOW_EQUAL: return c || z;
+        case BRANCH_PARITY: return reg_check_flag(cpu->registers, FLG_P) != 0;
+        case BRANCH_NOT_PARITY: return reg_check_flag(cpu->registers, FLG_P) == 0;
+        default: return 0;
+    }
+}
+
+void CPU_conditional_transfer(CPU* cpu, memory* mem, branch_condition condition, int is_call) {
+    if (CPU_branch_condition(cpu, condition)) {
+        if (is_call) _call(cpu, mem);
+        else _jmp(cpu, mem);
+    } else {
+        ins_encoding skipped = {.single_oper = 1};
+        if (CPU_read_operand_bytes(cpu, mem, &skipped) == MEM_READ_FAILURE)
+            CPU_fail(cpu, "Invalid branch operand @ 0x%08X.", cpu->registers->PC);
+    }
+}
+
 void CPU_call_addr(CPU* cpu, memory* mem, uint32_t calladdr) {
 
     CPU_stack_push(cpu, mem, cpu->registers->PC);
     CPU_jump_addr(cpu, calladdr);
 }
 
-static uint32_t CPU_flag_sign_mask(uint8_t width_bits) {
+uint32_t CPU_flag_sign_mask(uint8_t width_bits) {
     switch (width_bits) {
         case 8: return 0x80u;
         case 16: return 0x8000u;
@@ -299,7 +354,7 @@ static uint32_t CPU_flag_sign_mask(uint8_t width_bits) {
     }
 }
 
-static uint32_t CPU_flag_width_mask(uint8_t width_bits) {
+uint32_t CPU_flag_width_mask(uint8_t width_bits) {
     switch (width_bits) {
         case 8: return 0xffu;
         case 16: return 0xffffu;
@@ -308,15 +363,13 @@ static uint32_t CPU_flag_width_mask(uint8_t width_bits) {
     }
 }
 
-static void CPU_update_common_flags(CPU* cpu, uint32_t val, uint8_t width_bits) {
+void CPU_update_common_flags(CPU* cpu, uint32_t val, uint8_t width_bits) {
     uint32_t width_mask = CPU_flag_width_mask(width_bits);
     uint32_t sign_mask = CPU_flag_sign_mask(width_bits);
     val &= width_mask;
     if (val == 0) reg_set_flags(cpu->registers, FLG_Z);
     if ((val & sign_mask) != 0) reg_set_flags(cpu->registers, FLG_N);
 }
-
-static void CPU_update_add_flags(CPU* cpu, uint32_t dest, uint32_t src, uint32_t val, uint8_t width_bits);
 
 void CPU_update_flags8(CPU* cpu, uint8_t dest, uint8_t src, uint8_t val) {
     reg_reset_arithmetic_flags(cpu->registers);
@@ -334,7 +387,7 @@ void CPU_update_flags32(CPU* cpu, uint32_t dest, uint32_t src, uint32_t val) {
     CPU_update_add_flags(cpu, dest, src, val, 32);
 }
 
-static void CPU_update_add_flags(CPU* cpu, uint32_t dest, uint32_t src, uint32_t val, uint8_t width_bits) {
+void CPU_update_add_flags(CPU* cpu, uint32_t dest, uint32_t src, uint32_t val, uint8_t width_bits) {
     uint32_t max_value = width_bits == 8 ? 0xffu : width_bits == 16 ? 0xffffu : 0xffffffffu;
     uint32_t sign_mask = CPU_flag_sign_mask(width_bits);
 
@@ -342,7 +395,7 @@ static void CPU_update_add_flags(CPU* cpu, uint32_t dest, uint32_t src, uint32_t
     if (((dest ^ val) & ((src ^ val) & sign_mask)) != 0u) reg_set_flags(cpu->registers, FLG_O);
 }
 
-static void CPU_update_sub_flags(CPU* cpu, uint32_t dest, uint32_t src, uint32_t val, uint8_t width_bits) {
+void CPU_update_sub_flags(CPU* cpu, uint32_t dest, uint32_t src, uint32_t val, uint8_t width_bits) {
     uint32_t sign_mask = CPU_flag_sign_mask(width_bits);
 
     if (width_bits == 8) {
@@ -358,7 +411,7 @@ static void CPU_update_sub_flags(CPU* cpu, uint32_t dest, uint32_t src, uint32_t
     if (((dest ^ src) & ((dest ^ val) & sign_mask)) != 0u) reg_set_flags(cpu->registers, FLG_O);
 }
 
-static void CPU_update_shift_flags(CPU* cpu, uint32_t dest, uint32_t count, uint32_t val, uint8_t width_bits, int shift_left) {
+void CPU_update_shift_flags(CPU* cpu, uint32_t dest, uint32_t count, uint32_t val, uint8_t width_bits, int shift_left) {
     if (count == 0 || count > width_bits) return;
 
     uint32_t carry_bit = shift_left ? width_bits - count : count - 1;
@@ -576,6 +629,215 @@ int CPU_write_dest(CPU* cpu, memory* mem, ins_encoding* ins, uint32_t val) {
     }
 }
 
+int CPU_valid_conversion_register(ins_encoding* ins, int source) {
+    uint8_t type = source ? ins->opertype.src_type : ins->opertype.dest_type;
+    int code = source ? ins->regselect.src : ins->regselect.dest;
+    if (!CPU_dest_is_reg(type)) return 1;
+    if (type == REG8) {
+        code = CPU_get_regcode_8bit(&ins->regselect, source ? SRC : DEST);
+        return code <= REG_EFX;
+    }
+    return CPU_get_reg_idx(code) >= 0;
+}
+
+int CPU_read_sized_operand(CPU* cpu, memory* mem, ins_encoding* ins,
+                                  int source, uint32_t* value) {
+    uint8_t type = source ? ins->opertype.src_type : ins->opertype.dest_type;
+    if (!CPU_dest_is_mem(type)) {
+        *value = source ? CPU_decode_src(cpu, mem, ins) : CPU_decode_dest(cpu, mem, ins);
+        return 1;
+    }
+    uint32_t addr = CPU_calc_addr(cpu, ins);
+    int read;
+    if (type == MEM8) {
+        uint8_t byte = 0;
+        read = mem_read_byte(mem, addr, &byte);
+        *value = byte;
+    }
+    else if (type == MEM16) {
+        uint16_t word = 0;
+        read = mem_read_word(mem, addr, &word);
+        *value = word;
+    }
+    else read = mem_read_dword(mem, addr, value);
+    if (read == MEM_READ_FAILURE) {
+        CPU_fail(cpu, "Invalid conversion operand read.");
+        return 0;
+    }
+    return 1;
+}
+
+int CPU_write_conversion_result(CPU* cpu, memory* mem, ins_encoding* ins, uint32_t value) {
+    if (CPU_dest_is_mem(ins->opertype.dest_type)) {
+        uint32_t addr = CPU_calc_addr(cpu, ins);
+        int write = ins->opertype.dest_type == MEM16 ?
+            mem_write_word(mem, addr, (uint16_t)value) : mem_write_dword(mem, addr, value);
+        if (write == MEM_WRITE_FAILURE) {
+            CPU_fail(cpu, "Invalid conversion operand write.");
+            return 0;
+        }
+    }
+    else CPU_write_dest(cpu, mem, ins, value);
+    return 1;
+}
+
+int CPU_read_conversion(CPU* cpu, memory* mem, ins_encoding* ins, uint32_t* value) {
+    if (CPU_read_operand_bytes(cpu, mem, ins) == MEM_READ_FAILURE) {
+        CPU_fail(cpu, "Invalid conversion instruction read.");
+        return 0;
+    }
+    if (!CPU_destsize_32(ins->opertype.dest_type) || ins->opertype.src_type != UNKNOWN ||
+        !CPU_valid_conversion_register(ins, 0)) {
+        CPU_exception(cpu, mem, CPU_EXCEPTION_INVOP);
+        return 0;
+    }
+    return CPU_read_sized_operand(cpu, mem, ins, 0, value);
+}
+
+int CPU_float_binary32(CPU_FLOAT_OP operation, uint32_t left, uint32_t right, uint32_t* result, uint8_t* raised_flags) {
+    if (operation < CPU_FLOAT_ADD || operation > CPU_FLOAT_MOD) return 0;
+    int saved_errno = errno;
+    fenv_t environment;
+#if defined(__SSE__)
+    unsigned saved_mxcsr = _mm_getcsr();
+#endif
+    if (feholdexcept(&environment) != 0) {
+        errno = saved_errno;
+        return 0;
+    }
+    // Mask host FP traps, select nearest-even, and enable gradual underflow.
+    // Restore the complete caller environment, including its exception flags.
+    if (fesetenv(FE_DFL_ENV) != 0 || fesetround(FE_TONEAREST) != 0) {
+        fesetenv(&environment);
+#if defined(__SSE__)
+        _mm_setcsr(saved_mxcsr);
+#endif
+        errno = saved_errno;
+        return 0;
+    }
+#if defined(__SSE__)
+    // MinGW's fenv does not reset all MXCSR controls. Explicitly mask traps,
+    // select nearest-even, and disable flush-to-zero/denormals-are-zero.
+    _mm_setcsr(0x1f80u);
+#endif
+    float left_value, right_value;
+    memcpy(&left_value, &left, sizeof(left_value));
+    memcpy(&right_value, &right, sizeof(right_value));
+    // Volatile loads/stores keep runtime operations inside the environment above
+    // and round each result to float storage before restoring the host state.
+    volatile float a = left_value, b = right_value, value;
+    switch (operation) {
+        case CPU_FLOAT_ADD: value = a + b; break;
+        case CPU_FLOAT_SUB: value = a - b; break;
+        case CPU_FLOAT_MUL: value = a * b; break;
+        case CPU_FLOAT_DIV: value = a / b; break;
+        case CPU_FLOAT_MOD: value = fmodf(a, b); break;
+        default: value = 0.0f; break;
+    }
+    float stored = value;
+    uint32_t bits;
+    memcpy(&bits, &stored, sizeof(bits));
+    int exceptions = fetestexcept(FE_ALL_EXCEPT);
+    uint8_t raised = 0;
+    if (exceptions & FE_INVALID) raised |= FFLG_INVALID;
+    if (exceptions & FE_DIVBYZERO) raised |= FFLG_DIVZERO;
+    if (exceptions & FE_OVERFLOW) raised |= FFLG_OVERFLOW;
+    if (exceptions & FE_UNDERFLOW) raised |= FFLG_UNDERFLOW;
+    if (exceptions & FE_INEXACT) raised |= FFLG_INEXACT;
+#if defined(__SSE__)
+    unsigned status = _mm_getcsr();
+    if (status & 0x01u) raised |= FFLG_INVALID;
+    if (status & 0x04u) raised |= FFLG_DIVZERO;
+    if (status & 0x08u) raised |= FFLG_OVERFLOW;
+    if (status & 0x10u) raised |= FFLG_UNDERFLOW;
+    if (status & 0x20u) raised |= FFLG_INEXACT;
+#endif
+    int restored = fesetenv(&environment);
+#if defined(__SSE__)
+    _mm_setcsr(saved_mxcsr);
+#endif
+    errno = saved_errno;
+    if (restored != 0) return 0;
+    // Do not expose host-specific NaN signs or payloads to TKY programs.
+    if ((bits & 0x7fffffffu) > 0x7f800000u) bits = 0x7fc00000u;
+    *result = bits;
+    *raised_flags = raised;
+    return 1;
+}
+
+int CPU_read_float_operands(CPU* cpu, memory* mem, ins_encoding* ins, uint32_t* left, uint32_t* right) {
+    if (CPU_read_operand_bytes(cpu, mem, ins) == MEM_READ_FAILURE) {
+        CPU_fail(cpu, "Invalid floating-point instruction read.\n");
+        return 0;
+    }
+    uint8_t destination = ins->opertype.dest_type, source = ins->opertype.src_type;
+    if (!CPU_destsize_32(destination) ||
+        (!CPU_srcsize_32(source) && source != NUMBER && source != UNKNOWN) ||
+        (CPU_dest_is_mem(destination) && CPU_src_is_mem(source)) ||
+        !CPU_valid_conversion_register(ins, 0) || !CPU_valid_conversion_register(ins, 1)) {
+        CPU_exception(cpu, mem, CPU_EXCEPTION_INVOP);
+        return 0;
+    }
+    if (!CPU_read_sized_operand(cpu, mem, ins, 0, left)) return 0;
+    if (source == NUMBER) *right = ins->imm_val;
+    else if (source == UNKNOWN) {
+        if (mem_read_dword(mem, ins->sym, right) == MEM_READ_FAILURE) {
+            CPU_fail(cpu, "Invalid floating-point symbol read.\n");
+            return 0;
+        }
+    }
+    else if (!CPU_read_sized_operand(cpu, mem, ins, 1, right)) return 0;
+    return 1;
+}
+
+void CPU_float_arithmetic(CPU* cpu, memory* mem, CPU_FLOAT_OP operation) {
+    ins_encoding encoding = {0};
+    uint32_t left = 0, right = 0, result = 0;
+    uint8_t raised = 0;
+    if (!CPU_read_float_operands(cpu, mem, &encoding, &left, &right)) return;
+    if (!CPU_float_binary32(operation, left, right, &result, &raised)) {
+        CPU_fail(cpu, "Could not evaluate binary32 arithmetic.\n");
+        return;
+    }
+    if (CPU_write_conversion_result(cpu, mem, &encoding, result))
+        cpu->registers->fflags |= raised;
+}
+
+void CPU_float_compare(CPU* cpu, memory* mem) {
+    ins_encoding encoding = {0};
+    uint32_t left = 0, right = 0;
+    if (!CPU_read_float_operands(cpu, mem, &encoding, &left, &right)) return;
+    uint32_t left_abs = left & 0x7fffffffu, right_abs = right & 0x7fffffffu;
+    uint8_t comparison = 0;
+    // Compare representations without host arithmetic: even signaling NaNs are
+    // quiet/unordered here and do not raise FP exceptions or alter host state.
+    if (left_abs > POSINFINITY || right_abs > POSINFINITY)
+        comparison = FLG_Z | FLG_C | FLG_P;
+    else if (left == right || (left_abs == 0 && right_abs == 0)) comparison = FLG_Z;
+    else {
+        int less;
+        if ((left ^ right) & 0x80000000u) less = (left >> 31) != 0;
+        else less = (left >> 31) ? left > right : left < right;
+        if (less) comparison = FLG_C;
+    }
+    reg_reset_arithmetic_flags(cpu->registers);
+    reg_set_flags(cpu->registers, comparison);
+}
+
+void CPU_get_float_flags(CPU* cpu, memory* mem) {
+    ins_encoding encoding = {.single_oper = 1};
+    if (CPU_read_operand_bytes(cpu, mem, &encoding) == MEM_READ_FAILURE) {
+        CPU_fail(cpu, "Invalid getf instruction read.\n");
+        return;
+    }
+    if (encoding.opertype.dest_type != REG32 || encoding.opertype.src_type != UNKNOWN ||
+        !CPU_valid_conversion_register(&encoding, 0)) {
+        CPU_exception(cpu, mem, CPU_EXCEPTION_INVOP);
+        return;
+    }
+    CPU_write_dest(cpu, mem, &encoding, cpu->registers->fflags);
+}
+
 uint32_t CPU_calc_addr(CPU* cpu, ins_encoding* ins) {
     uint32_t index = 0, base = 0;
     int scale = 0;
@@ -697,6 +959,20 @@ int CPU_dest_is_num(uint8_t dest) {
 }
 int CPU_src_is_num(uint8_t src) {
     return (src == NUMBER);
+}
+
+int CPU_dest_size(uint8_t dest) {
+    if (CPU_destsize_8(dest)) return 8;
+    else if (CPU_destsize_16(dest)) return 16;
+    else if (CPU_destsize_32(dest)) return 32;
+    return 0;
+}
+
+int CPU_src_size(uint8_t src) {
+    if (CPU_srcsize_8(src)) return 8;
+    else if (CPU_srcsize_16(src)) return 16;
+    else if (CPU_srcsize_32(src)) return 32;
+    return 0;
 }
 
 int CPU_destsize_32(uint8_t dest) {

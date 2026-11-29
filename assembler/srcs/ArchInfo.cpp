@@ -11,7 +11,7 @@ using std::map;
 using std::vector;
 
 
-string ArchInfo::operators = "+-*/";
+string ArchInfo::operators = "+-*/%&|^~!<>=";
 int ArchInfo::dwrstart = 18;
 
 vector<string> ArchInfo::reglist = {
@@ -107,19 +107,38 @@ map<string, uint8_t> ArchInfo::insmap = {
     {"slz",  (ubyte)INS_SLZ},
     {"sln",  (ubyte)INS_SLN},
     {"sli",  (ubyte)INS_SLI},
-    {"ja",   0x48},
-    {"jae",  0x49},
-    {"jbe",  0x4A},
-    {"cala", 0x4B},
-    {"calae",0x4C},
-    {"calbe",0x4D},
-    {"iret", 0x4E},
-    {"livt", 0x4F},
-    {"outp", 0x50},
-    {"hlt", 0x51},
-    {"dbg", 0x52},
-    {"rem", 0x53},
-    {"excep", 0x54}
+    {"ja",   (ubyte)INS_JA},
+    {"jae",  (ubyte)INS_JAE},
+    {"jbe",  (ubyte)INS_JBE},
+    {"cala", (ubyte)INS_CALA},
+    {"calae",(ubyte)INS_CALAE},
+    {"calbe",(ubyte)INS_CALBE},
+    {"iret", (ubyte)INS_IRET},
+    {"livt", (ubyte)INS_LIVT},
+    {"outp", (ubyte)INS_OUTP},
+    {"hlt",  (ubyte)INS_HLT},
+    {"dbg",  (ubyte)INS_DBG},
+    {"rem",  (ubyte)INS_REM},
+    {"excep",(ubyte)INS_EXCEP},
+    {"movsx", (ubyte)INS_MOVSX},
+    {"ctf", (ubyte)INS_CTF},
+    {"fadd", (ubyte)INS_FADD},
+    {"fsub", (ubyte)INS_FSUB},
+    {"fmul", (ubyte)INS_FMUL},
+    {"fdiv", (ubyte)INS_FDIV},
+    {"fmod", (ubyte)INS_FMOD},
+    {"fcmp", (ubyte)INS_FCMP},
+    {"getf", (ubyte)INS_GETF},
+    {"clrf", (ubyte)INS_CLRF},
+    {"jp", (ubyte)INS_JP},
+    {"jnp", (ubyte)INS_JNP},
+    {"calp", (ubyte)INS_CALP},
+    {"calnp", (ubyte)INS_CALNP},
+    {"clp", (ubyte)INS_CLP},
+    {"slp", (ubyte)INS_SLP},
+    {"pshall", (ubyte)INS_PSHALL},
+    {"popall", (ubyte)INS_POPALL},
+    {"pcreq", (ubyte)INS_PCREQ}
 };
 
 map<string, uint8_t> ArchInfo::reg_select_map = {

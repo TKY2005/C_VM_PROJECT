@@ -57,6 +57,7 @@ void vm_init(int memsize) {
         printf("BIOS ROM is not initialized. Please initialize first using vm_init\n");
     }
     clock_configure(vm_conf.cycle_count);
+    if (vm_clock_start() != 0) return;
     vm_entry = vm_conf.entrypoint;
 
     vm_ic = ic_init();
@@ -86,6 +87,7 @@ void vm_init_nomem() {
     instruction* ins_set = setup_instruction_set();
     vm_cpu = CPU_init(regfile, ins_set);
     clock_configure(vm_conf.cycle_count);
+    if (vm_clock_start() != 0) return;
 }
 
 void vm_shutdown() {

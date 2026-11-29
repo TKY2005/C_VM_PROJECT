@@ -32,7 +32,7 @@ void log_close() {
     if (log_file) fclose(log_file);
 }
 
-void printd(char* log, ...) {
+void printd(const char* log, ...) {
     if (!dolog) return;
     time_t time_now = time(NULL);
     struct tm* t = localtime(&time_now);

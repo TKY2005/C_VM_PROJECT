@@ -58,7 +58,8 @@ absolute. The disassembler follows reachable instructions from the image
 start and discovered control-flow targets, then makes a linear-sweep guess at
 remaining code islands and presents other ranges as data, combining printable
 ASCII runs into quoted strings when possible. Instruction bytes are padded
-independently of reconstructed data rows.
+independently of reconstructed data rows. This human-readable listing is not
+intended to be reassembled into an identical flat image.
 
 `--max` (or `-m`) limits the generated image size; suffixes `b`, `k`, `m`, and
 `g` mean bytes and powers of 1024. A suffix is optional and defaults to bytes.
@@ -79,3 +80,52 @@ order as numeric data. Data declarations may span lines; a comma at the end of
 a data row continues the declaration, and the directive may be placed on its
 own line after the label. Diagnostics include the source location, source
 line, and token at the reported column.
+
+Generated output ranges must be disjoint: an `org` that places emitted bytes over
+an earlier instruction, data item, or reservation is an error. Backward placement
+into an unused range remains valid. Zero-length reservations emit no bytes and do
+not establish the flat image base.
+
+Constant expressions support `+ - * / %`, shifts, bitwise `& ^ | ~`, comparisons,
+and logical `! && ||`, with C precedence and short-circuit logical evaluation.
+The assembler evaluates 32-bit unsigned bits; compiler-generated signed layout
+expressions lower to equivalent unsigned expressions. Integer casts are lowered
+by the compiler. Memory register terms still obey the existing base/index/scale
+restrictions. This permits deferred TKYC directives to resolve after exact
+instruction sizes are known without changing VM instructions or encoding.
+Provisional layout tolerates zero divisors/invalid shift counts while forward
+symbols are unresolved; the mandatory resolved pass still diagnoses them.
+
+
+## Integer extension and numeric conversions
+
+`movsx` supports byte-to-word/dword and word-to-dword widening with explicitly
+sized register/memory operands. Ordinary `mov` zero-extends narrower sources.
+`ctf` (signed int32 to binary32) and `cti` (binary32 to signed int32) each convert
+one 32-bit register or `dword` memory operand in place. Successful conversions
+preserve flags. The assembler rejects other sizes and operand forms; the VM also
+validates bytecode. See [conversion rules and examples](../vm/docs/conversions.md)
+for rounding, truncation, and exception behavior. Run `make test_vm_conversions`
+for assembler and production CPU checks.
+
+
+## Binary32 arithmetic
+
+`fadd`, `fsub`, `fmul`, `fdiv`, and `fmod` perform two-operand float arithmetic
+in ordinary 32-bit registers or dword memory. Sources can also be raw immediate
+bits or direct symbols (read as dwords). CPU flags are preserved; byte/word
+operands are invalid. See [float arithmetic rules](../vm/docs/float-arithmetic.md)
+for binary32 representation, remainder semantics, and special values.
+
+
+`fcmp` reads two binary32 values and sets Z/C/P for greater, less, equal or
+unordered results, clearing N/O and preserving control flags. `getf register32`
+reads the separate sticky FP exception byte; operandless `clrf` clears it. These
+status instructions preserve regular flags. See the
+[comparison and status specification](../vm/docs/float-arithmetic.md) for masks,
+NaN-sensitive unsigned branching, and software exception inspection.
+
+
+`jp`/`jnp` jump when P is set/clear; `calp`/`calnp` are the corresponding
+conditional calls. They accept one target operand and preserve both flag registers.
+After `fcmp`, use `jp` to handle unordered/NaN before testing equality or less-than.

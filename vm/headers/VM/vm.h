@@ -8,10 +8,9 @@
 #include<VM/vm_display.h>
 
 #include<stdint.h>
-#include<stdbool.h>
 #include<pthread.h>
 
-#define VM_VER "2.2.0b"
+#define VM_VER "3.0.0b"
 
 // ERRORS: < 0
 #define FILE_NOT_OPEN -1

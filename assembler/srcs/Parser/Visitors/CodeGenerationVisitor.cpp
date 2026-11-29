@@ -2,6 +2,7 @@
 #include<algorithm>
 #include<cstdint>
 #include<limits>
+#include<iterator>
 #include<stdexcept>
 #include<string>
 #include<vector>
@@ -60,6 +61,7 @@ std::any CodeGenerationVisitor::generate(ParseResult& result, AsmContext& c)
     c.generatedBaseSet = false;
     c.generatedBaseAddress = 0;
     addressIndices.clear();
+    outputRanges.clear();
     for (const auto& node : result.parsedLines) {
         if (!node) throw std::runtime_error("parser produced an empty node");
         try {
@@ -102,9 +104,28 @@ uint32_t CodeGenerationVisitor::nextLength(ParseObject& a, AsmContext& c)
 
 void CodeGenerationVisitor::ensureOutputRange(uint32_t address, uint32_t length, AsmContext& c)
 {
+    // Zero-byte reservations must not establish a flat image base.
+    if (!length) return;
     if (length > std::numeric_limits<uint32_t>::max() - address) {
         throw std::runtime_error("generated output exceeds the 32-bit address space");
     }
+    const uint64_t rangeEnd = static_cast<uint64_t>(address) + length;
+    auto next = outputRanges.lower_bound(address);
+    if ((next != outputRanges.end() && next->first < rangeEnd) ||
+        (next != outputRanges.begin() && std::prev(next)->second > address)) {
+        throw std::runtime_error("generated output overlaps a previously emitted address range");
+    }
+    // Coalesce adjacent intervals so tracking stays proportional to code islands,
+    // rather than the number of bytes/instructions in an ordinary flat image.
+    uint32_t rangeStart = address;
+    if (next != outputRanges.begin() && std::prev(next)->second == address) {
+        auto previous = std::prev(next); rangeStart = previous->first; outputRanges.erase(previous);
+    }
+    uint64_t mergedEnd = rangeEnd;
+    if (next != outputRanges.end() && next->first == rangeEnd) {
+        mergedEnd = next->second; outputRanges.erase(next);
+    }
+    outputRanges.emplace(rangeStart, mergedEnd);
     if (!c.generatedBaseSet) {
         c.generatedBaseAddress = address;
         c.generatedBaseSet = true;
@@ -217,6 +238,7 @@ std::any CodeGenerationVisitor::visit(ResNode& a, AsmContext& c)
 {
     uint32_t start = nextAddress(a, c);
     uint32_t length = nextLength(a, c);
+    if (!length) return length;
     ensureOutputRange(start, length, c);
     const size_t offset = static_cast<size_t>(start - c.generatedBaseAddress);
     std::fill(

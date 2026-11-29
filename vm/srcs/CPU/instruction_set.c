@@ -12,10 +12,6 @@
 #include<math.h>
 #include<time.h>
 
-/*TODO: 
-implement the new branch instructions
-*/
-
 instruction* create_ins_table() {
     instruction* ins_table = (instruction*) calloc(0x100, sizeof(instruction*));
     return ins_table;
@@ -203,7 +199,31 @@ void _rnd(CPU* cpu, memory* mem) { // src is the upper bound whereas the lower b
         CPU_write_dest(cpu, mem, ins, val);
     }
 }
-void _cti(CPU* cpu, memory* mem) { }
+// Conversion instructions use integer bit operations so VM rounding never depends
+// on the host floating-point environment or out-of-range C casts.
+void _cti(CPU* cpu, memory* mem) {
+    ins_encoding encoding = {.single_oper = 1};
+    uint32_t bits = 0;
+    if (!CPU_read_conversion(cpu, mem, &encoding, &bits)) return;
+
+    uint32_t sign = bits >> 31;
+    uint32_t exponent = (bits >> 23) & 0xffu;
+    uint32_t fraction = bits & 0x7fffffu;
+    // NaN/infinity and values beyond signed int32 range trap before any write.
+    if (exponent == 255 || exponent > 158 ||
+        (exponent == 158 && (!sign || fraction != 0))) {
+        CPU_exception(cpu, mem, CPU_EXCEPTION_CONVERSION);
+        return;
+    }
+    uint32_t magnitude = 0;
+    if (exponent >= 127) {
+        uint32_t significand = 0x800000u | fraction;
+        uint32_t shift = exponent - 127;
+        magnitude = shift < 23 ? significand >> (23 - shift) : significand << (shift - 23);
+    }
+    // Discarding fraction bits truncates toward zero, including subnormals/-0.
+    CPU_write_conversion_result(cpu, mem, &encoding, sign ? 0u - magnitude : magnitude);
+}
 
 void _inc(CPU* cpu, memory* mem) {
     ins_encoding encoding = {0};
@@ -325,49 +345,6 @@ void _call(CPU* cpu, memory* mem) {
     uint32_t calladdr = CPU_decode_dest(cpu, mem, &ins);
     CPU_call_addr(cpu, mem, calladdr);
 }
-typedef enum {
-    BRANCH_ALWAYS, BRANCH_EQUAL, BRANCH_NOT_EQUAL, BRANCH_LESS,
-    BRANCH_LESS_EQUAL, BRANCH_GREATER, BRANCH_GREATER_EQUAL,
-    BRANCH_BELOW, BRANCH_CARRY, BRANCH_OVERFLOW, BRANCH_NOT_CARRY,
-    BRANCH_NOT_OVERFLOW, BRANCH_ABOVE, BRANCH_ABOVE_EQUAL, BRANCH_BELOW_EQUAL
-} branch_condition;
-
-static int CPU_branch_condition(CPU* cpu, branch_condition condition) {
-    int z = reg_check_flag(cpu->registers, FLG_Z) != 0;
-    int n = reg_check_flag(cpu->registers, FLG_N) != 0;
-    int c = reg_check_flag(cpu->registers, FLG_C) != 0;
-    int o = reg_check_flag(cpu->registers, FLG_O) != 0;
-    switch (condition) {
-        case BRANCH_ALWAYS: return 1;
-        case BRANCH_EQUAL: return z;
-        case BRANCH_NOT_EQUAL: return !z;
-        case BRANCH_LESS: return n != o;
-        case BRANCH_LESS_EQUAL: return z || (n != o);
-        case BRANCH_GREATER: return !z && (n == o);
-        case BRANCH_GREATER_EQUAL: return n == o;
-        case BRANCH_BELOW:
-        case BRANCH_CARRY: return c;
-        case BRANCH_NOT_CARRY: return !c;
-        case BRANCH_OVERFLOW: return o;
-        case BRANCH_NOT_OVERFLOW: return !o;
-        case BRANCH_ABOVE: return !c && !z;
-        case BRANCH_ABOVE_EQUAL: return !c;
-        case BRANCH_BELOW_EQUAL: return c || z;
-        default: return 0;
-    }
-}
-
-static void CPU_conditional_transfer(CPU* cpu, memory* mem, branch_condition condition, int is_call) {
-    if (CPU_branch_condition(cpu, condition)) {
-        if (is_call) _call(cpu, mem);
-        else _jmp(cpu, mem);
-    } else {
-        ins_encoding skipped = {.single_oper = 1};
-        if (CPU_read_operand_bytes(cpu, mem, &skipped) == MEM_READ_FAILURE)
-            CPU_fail(cpu, "Invalid branch operand @ 0x%08X.", cpu->registers->PC);
-    }
-}
-
 void _cale(CPU* cpu, memory* mem) {
     CPU_conditional_transfer(cpu, mem, BRANCH_EQUAL, 1);
 }
@@ -806,4 +783,160 @@ void _excep(CPU* cpu, memory* mem) {
     int read = CPU_read_operand_bytes(cpu, mem, &encoding);
 
     CPU_write_dest(cpu, mem, &encoding, (uint32_t) cpu->registers->EXPREG);
+}
+
+void _movsx(CPU* cpu, memory* mem) {
+    ins_encoding encoding = {0};
+    if (CPU_read_operand_bytes(cpu, mem, &encoding) == MEM_READ_FAILURE) {
+        CPU_fail(cpu, "Invalid sign-extension instruction read.");
+        return;
+    }
+    int sourceSize = CPU_src_size(encoding.opertype.src_type);
+    int destinationSize = CPU_dest_size(encoding.opertype.dest_type);
+    if ((sourceSize != 8 && sourceSize != 16) || destinationSize <= sourceSize ||
+        (CPU_src_is_mem(encoding.opertype.src_type) && CPU_dest_is_mem(encoding.opertype.dest_type)) ||
+        !CPU_valid_conversion_register(&encoding, 0) || !CPU_valid_conversion_register(&encoding, 1)) {
+        CPU_exception(cpu, mem, CPU_EXCEPTION_INVOP);
+        return;
+    }
+    uint32_t source = 0;
+    if (!CPU_read_sized_operand(cpu, mem, &encoding, 1, &source)) return;
+    uint32_t mask = (1u << sourceSize) - 1u;
+    source &= mask;
+    if (source & (1u << (sourceSize - 1))) source |= ~mask;
+    CPU_write_conversion_result(cpu, mem, &encoding, source);
+}
+
+void _ctf(CPU* cpu, memory* mem) {
+    ins_encoding encoding = {.single_oper = 1};
+    uint32_t value = 0;
+    if (!CPU_read_conversion(cpu, mem, &encoding, &value)) return;
+
+    uint32_t sign = value & 0x80000000u;
+    uint32_t magnitude = sign ? 0u - value : value;
+    if (magnitude == 0) {
+        CPU_write_conversion_result(cpu, mem, &encoding, 0);
+        return;
+    }
+    unsigned highestBit = 0;
+    for (uint32_t remaining = magnitude; remaining >>= 1;) ++highestBit;
+    uint32_t exponent = highestBit + 127;
+    uint32_t significand;
+    if (highestBit <= 23) significand = magnitude << (23 - highestBit);
+    else {
+        unsigned shift = highestBit - 23;
+        significand = magnitude >> shift;
+        uint32_t remainder = magnitude & ((1u << shift) - 1u);
+        uint32_t halfway = 1u << (shift - 1);
+        // Round to nearest, ties to even. Rounding can carry into the exponent.
+        if (remainder > halfway || (remainder == halfway && (significand & 1u))) {
+            ++significand;
+            if (significand == 0x1000000u) {
+                significand >>= 1;
+                ++exponent;
+            }
+        }
+    }
+    uint32_t bits = sign | (exponent << 23) | (significand & 0x7fffffu);
+    CPU_write_conversion_result(cpu, mem, &encoding, bits);
+}
+
+void _fadd(CPU* cpu, memory* mem) {
+    CPU_float_arithmetic(cpu, mem, CPU_FLOAT_ADD);
+}
+
+void _fsub(CPU* cpu, memory* mem) {
+    CPU_float_arithmetic(cpu, mem, CPU_FLOAT_SUB);
+}
+
+void _fmul(CPU* cpu, memory* mem) {
+    CPU_float_arithmetic(cpu, mem, CPU_FLOAT_MUL);
+}
+
+void _fdiv(CPU* cpu, memory* mem) {
+    CPU_float_arithmetic(cpu, mem, CPU_FLOAT_DIV);
+}
+
+void _fmod(CPU* cpu, memory* mem) {
+    CPU_float_arithmetic(cpu, mem, CPU_FLOAT_MOD);
+}
+
+void _fcmp(CPU* cpu, memory* mem) {
+    CPU_float_compare(cpu, mem);
+}
+
+void _getf(CPU* cpu, memory* mem) {
+    CPU_get_float_flags(cpu, mem);
+}
+
+void _clrf(CPU* cpu, memory* mem) {
+    cpu->registers->fflags = 0;
+}
+
+void _jp(CPU* cpu, memory* mem) {
+    CPU_conditional_transfer(cpu, mem, BRANCH_PARITY, 0);
+}
+
+void _jnp(CPU* cpu, memory* mem) {
+    CPU_conditional_transfer(cpu, mem, BRANCH_NOT_PARITY, 0);
+}
+
+void _calp(CPU* cpu, memory* mem) {
+    CPU_conditional_transfer(cpu, mem, BRANCH_PARITY, 1);
+}
+
+void _calnp(CPU* cpu, memory* mem) {
+    CPU_conditional_transfer(cpu, mem, BRANCH_NOT_PARITY, 1);
+}
+
+void _clp(CPU* cpu, memory* mem) {
+    reg_clear_flags(cpu->registers, FLG_P);
+}
+
+void _slp(CPU* cpu, memory* mem) {
+    reg_set_flags(cpu->registers, FLG_P);
+}
+
+void _pshall(CPU* cpu, memory* mem) {
+    CPU_stack_push(cpu, mem, cpu->registers->A);
+    CPU_stack_push(cpu, mem, cpu->registers->B);
+    CPU_stack_push(cpu, mem, cpu->registers->C);
+    CPU_stack_push(cpu, mem, cpu->registers->D);
+    CPU_stack_push(cpu, mem, cpu->registers->E);
+    CPU_stack_push(cpu, mem, cpu->registers->F);
+    CPU_stack_push(cpu, mem, cpu->registers->SI);
+    CPU_stack_push(cpu, mem, cpu->registers->DI);
+    CPU_stack_push(cpu, mem, cpu->registers->CS);
+    CPU_stack_push(cpu, mem, cpu->registers->DS);
+    CPU_stack_push(cpu, mem, cpu->registers->SS);
+}
+
+void _popall(CPU* cpu, memory* mem) {
+    CPU_stack_pop(cpu, mem, &cpu->registers->SS);
+    CPU_stack_pop(cpu, mem, &cpu->registers->DS);
+    CPU_stack_pop(cpu, mem, &cpu->registers->CS);
+    CPU_stack_pop(cpu, mem, &cpu->registers->DI);
+    CPU_stack_pop(cpu, mem, &cpu->registers->SI);
+    CPU_stack_pop(cpu, mem, &cpu->registers->F);
+    CPU_stack_pop(cpu, mem, &cpu->registers->E);
+    CPU_stack_pop(cpu, mem, &cpu->registers->D);
+    CPU_stack_pop(cpu, mem, &cpu->registers->C);
+    CPU_stack_pop(cpu, mem, &cpu->registers->B);
+    CPU_stack_pop(cpu, mem, &cpu->registers->A);
+}
+
+
+void _pcreq(CPU* cpu, memory* mem) {
+    ins_encoding ins = {.single_oper = 1};
+    if (CPU_read_operand_bytes(cpu, mem, &ins) == MEM_READ_FAILURE) {
+        CPU_fail(cpu, "Invalid exception-PC instruction read.\n");
+        return;
+    }
+    if ((!CPU_dest_is_reg(ins.opertype.dest_type) && !CPU_dest_is_mem(ins.opertype.dest_type)) ||
+        ins.opertype.src_type != UNKNOWN || !CPU_valid_conversion_register(&ins, 0)) {
+        CPU_exception(cpu, mem, CPU_EXCEPTION_INVOP);
+        return;
+    }
+    CPU_write_dest(cpu, mem, &ins, cpu->registers->PCEXCEP);
+    mem_read_byte(mem, cpu->registers->PCEXCEP, &cpu->registers->EXPREG);
 }

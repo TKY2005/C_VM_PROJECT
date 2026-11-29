@@ -1,0 +1,37 @@
+#define FOREGROUND 0xffffffff
+#define BACKGROUND 0x0000ffff
+
+[ADDRESS 0x2800]
+
+int main() {
+	size = sizeof(x) / 4;
+	for (int end = size - 1; end > 0; end--) {
+		print_pass();
+		for (int i = 0; i < end; i++) {
+		    if (x[i] > x[i + 1]) {
+				uint32 temp = x[i + 1];
+				x[i + 1] = x[i];
+				x[i] = temp;
+		    }
+		}
+	}
+	
+	return 0;
+}
+
+void print_pass() {
+	printf("%CF%CBPass #%02d: ", FOREGROUND, BACKGROUND, pass_counter);
+	for(int i = 0; i < size; i++) {
+		printf("%lu ", x[i]);
+	}
+	pass_counter++;
+	printf("\n");
+}
+
+uint8 pass_counter = 0, buff_offset = 0;
+uint32[] x = {2000000, 100, 50, 250, 130, 500, 200, 5500, 0, 0, 2, 1000000};
+uint8 size = 0;
+
+funcptr f -> void(char*, ...);
+
+f printf = (f) 0xf9c021e5;

@@ -1,0 +1,99 @@
+[ADDRESS 0x2800]
+
+#define CEASER 1
+#define CEASERD 2
+#define NOT 3
+#define XOR 4
+
+void cipher() {
+
+    display_msg(prompt);
+    txtinput(s);
+
+    display_msg("Enter the cipher method(1-ceaser cipher, 2-ceaser decipher, 3-NOT cipher, 4-XOR cipher): ");
+    uint8 method = (uint8) numinput();
+
+    display_msg("Enter the cipher key: ");
+    uint32 key = numinput();
+
+    if (method == CEASER) ceaser(s, key);
+    else if (method == CEASERD) ceaserd(s, key);
+    else if (method == NOT) notc(s);
+    else if (method == XOR) xorc(s, key);
+
+    __asm {
+        pshall
+        la si, s
+        mov edx, 0xffffffff
+        mov eex, 0
+        mov ah, 2
+        int 0x1
+        popall
+    }
+}
+
+void txtinput(char* s) {
+    __asm {
+        pshall
+        mov si, s
+        mov edx, 0xffffffff
+        mov eex, 0
+        mov ah, 4
+        int 0x1
+        popall
+    }
+}
+
+void display_msg(char* s) {
+    __asm {
+            pshall
+            mov si, s
+            mov edx, 0xffffffff
+            mov eex, 0
+            mov ah, 1
+            int 0x1
+            popall
+        }
+}
+
+uint32 numinput() {
+    char[256] n;
+
+    txtinput(n);
+    return bstoi(n, 10);
+}
+
+void ceaser(char* s, uint32 key) {
+
+    uint32 i = 0;
+    while (s[i]) {
+        s[i++] += key;
+    }
+}
+
+void ceaserd(char* s, uint32 key) {
+    uint32 i = 0;
+    while (s[i]) {
+        s[i++] -= key;
+    }
+}
+
+void notc(char* s) {
+    uint32 i = 0;
+    while (s[i]) {
+        s[i] = ~s[i];
+        i++;
+    }
+}
+
+void xorc(char* s, uint32 key) {
+    uint32 i = 0;
+    while (s[i]) {
+        s[i++] ^= key;
+    }
+}
+
+char* prompt = "Enter text to cipher: ";
+char[256] s;
+
+uint32* bstoi = 0xf9c00ab9;
