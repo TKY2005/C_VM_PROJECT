@@ -34,4 +34,4 @@ uint8 size = 0;
 
 funcptr f -> void(char*, ...);
 
-f printf = (f) 0xf9c021e5;
+f printf = (f) 0xf9c01b27;

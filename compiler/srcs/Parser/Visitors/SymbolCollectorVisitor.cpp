@@ -11,7 +11,8 @@ bool deferred(Expression& e, CompilerContext& c) {
         auto id = c.lookup(e.scope, e.text);
         return id && c.symbols[id].kind == Symbol::Kind::Section && !c.symbols[id].address;
     }
-    if (e.kind != K::Unary && e.kind != K::Binary && e.kind != K::Cast) return false;
+    if (e.kind != K::Unary && e.kind != K::Binary && e.kind != K::Cast && e.kind != K::BitExtract && e.kind != K::BitConcat) return false;
+    if ((e.kind == K::BitExtract || e.kind == K::BitConcat) && !e.bitWidth) return false;
     if (e.kind == K::Unary && e.text != "+" && e.text != "-" && e.text != "!" && e.text != "~") return false;
     if (e.kind == K::Cast && !c.integer(e.type)) return false;
     bool pending = false;
@@ -32,6 +33,16 @@ std::string expressionText(Expression& e, CompilerContext& c) {
     if (e.kind == Expression::Kind::Sizeof) return std::to_string(*e.sizeofBytes);
     if (e.kind == Expression::Kind::Name) return c.symbols.at(c.lookup(e.scope, e.text)).irName;
     if (e.operands.empty()) return e.text;
+    if (e.kind == Expression::Kind::BitExtract) {
+        auto low = *c.constant(*e.operands[1]);
+        auto mask = uint32_t((uint64_t(1) << *e.bitWidth) - 1);
+        return "((" + expressionText(*e.operands[0], c) + ">>" + std::to_string(low) + ")&" + std::to_string(mask) + ")";
+    }
+    if (e.kind == Expression::Kind::BitConcat) {
+        auto width = *e.operands[1]->bitWidth;
+        auto right = "(" + expressionText(*e.operands[1], c) + "&" + std::to_string(uint32_t((uint64_t(1) << width) - 1)) + ")";
+        return width == 32 ? right : "((" + expressionText(*e.operands[0], c) + "<<" + std::to_string(width) + ")|" + right + ")";
+    }
     if (e.kind == Expression::Kind::Cast) {
         auto source = expressionText(*e.operands[0], c); const auto& type = e.type.name;
         if (type == "bool") return "(" + source + "!=0)";

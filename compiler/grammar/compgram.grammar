@@ -53,7 +53,12 @@ bitwiseXor -> bitwiseAnd ("^" bitwiseAnd)*
 bitwiseAnd -> equality ("&" equality)*
 equality -> comparison (("==" | "!=") comparison)*
 comparison -> shift (("<" | "<=" | ">" | ">=") shift)*
-shift -> addition (("<<" | ">>") addition)*
+shift -> concatenation (("<<" | ">>") concatenation)*
+concatenation -> addition ("@" addition)*
+-- @ packs high-to-low into uint32, truncating excess high bits. Variables require
+-- explicit ranges; integer constants use minimum widths (zero uses one bit).
+-- Runtime range widths are allowed. Concatenations retain logical packed widths
+-- up to 32 bits when nested. Operands evaluate once, left to right.
 addition -> multiplication (("+" | "-") multiplication)*
 multiplication -> unary (("*" | "/" | "%") unary)*
 unary -> ("+" | "-" | "!" | "~" | "*" | "&" | updateOperator) unary | sizeofExpression | cast | postfix
@@ -63,7 +68,14 @@ sizeofExpression -> "sizeof" unary | "sizeof" "(" type ")"
 -- designators and incomplete arrays are invalid; named funcptr types use 4 bytes.
 cast -> "(" type ")" unary
 postfix -> primary postfixSuffix*
-postfixSuffix -> "(" expressionList? ")" | "[" expression "]" | "." NAME | updateOperator
+postfixSuffix -> "(" expressionList? ")" | "[" (":" | expression (":" expression)?) "]" | "." NAME | updateOperator
+-- n[low : high] extracts inclusive bits, returning the source primitive type.
+-- n[:] is n[0 : sizeof(n)*8-1], including its write and update semantics.
+-- Bounds are integer expressions satisfying 0 <= low <= high < sizeof(n)*8.
+-- Arrays, pointers, structs and functions are not bit-extraction operands.
+-- Ranges on writable, addressable primitives support assignment and updates,
+-- truncating writes to the range width and preserving surrounding bits.
+-- Ranges themselves have no address. Ordinary n[index] is unchanged.
 updateOperator -> "++" | "--"
 primary -> INTEGER | FLOAT | STRING | NAME | "(" expression ")" | inlineArray | structLiteral
 

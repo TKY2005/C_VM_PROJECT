@@ -12,10 +12,13 @@ tkasm
 /logs
 /documentation
 /compiler/tests
+/compiler/regressions
 /compiler/examples
 /compiler/docs
 /compiler/benchmarks
 /comp_progs/tests
+/comp_progs/regressions
 /compiler/lsp/tests
+/editors/vscode/tests
 /vm/docs
 /vm/tests

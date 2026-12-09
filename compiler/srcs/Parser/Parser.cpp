@@ -13,15 +13,16 @@ std::vector<NodePtr> single(NodePtr node) {
 void append(std::vector<NodePtr>& destination, std::vector<NodePtr> nodes) {
     for (auto& node : nodes) destination.push_back(std::move(node));
 }
-bool containsSizeof(const Expression& expression) {
-    if (expression.kind == Expression::Kind::Sizeof) return true;
-    for (const auto& operand : expression.operands) if (containsSizeof(*operand)) return true;
+bool requiresSemanticCheck(const Expression& expression) {
+    if (expression.kind == Expression::Kind::Sizeof || expression.kind == Expression::Kind::BitExtract ||
+        expression.kind == Expression::Kind::BitConcat) return true;
+    for (const auto& operand : expression.operands) if (requiresSemanticCheck(*operand)) return true;
     return false;
 }
 const std::map<std::string, int> precedence {
     {"=",1},{"+=",1},{"-=",1},{"*=",1},{"/=",1},{"%=",1},{"<<=",1},{">>=",1},{"&=",1},{"^=",1},{"|=",1},
     {"||",2},{"&&",3},{"|",4},{"^",5},{"&",6},{"==",7},{"!=",7},{"<",8},{"<=",8},{">",8},{">=",8},
-    {"<<",9},{">>",9},{"+",10},{"-",10},{"*",11},{"/",11},{"%",11}
+    {"<<",9},{">>",9},{"@",10},{"+",11},{"-",11},{"*",12},{"/",12},{"%",12}
 };
 }
 Parser::Parser(std::vector<Token> input, ErrorBucket& bucket, bool allowIncomplete)
@@ -120,7 +121,7 @@ Type Parser::type(bool signature) {
                 if (evaluated && (*evaluated <= 0 || uint64_t(*evaluated) > UINT32_MAX))
                     fail("array bound must be a positive 32-bit integer constant expression");
                 // Even a short-circuited sizeof operand must be type-checked.
-                if (evaluated && !containsSizeof(*expr)) bound = uint32_t(*evaluated);
+                if (evaluated && !requiresSemanticCheck(*expr)) bound = uint32_t(*evaluated);
                 else pending = std::move(expr);
             }
             consume("]"); value = Type::array(value, bound);
@@ -406,7 +407,7 @@ ExprPtr Parser::expression(int minimum) {
         auto found = precedence.find(peek().tokenstr);
         if (found == precedence.end() || found->second < minimum) break;
         Token op = advance(); int level = found->second;
-        auto node = make(level == 1 ? Expression::Kind::Assignment : Expression::Kind::Binary, op, op.tokenstr);
+        auto node = make(level == 1 ? Expression::Kind::Assignment : op.tokenstr == "@" ? Expression::Kind::BitConcat : Expression::Kind::Binary, op, op.tokenstr);
         node->operands.push_back(std::move(left));
         node->operands.push_back(expression(level == 1 ? level : level + 1)); left = std::move(node);
     }
@@ -460,7 +461,16 @@ ExprPtr Parser::postfix(ExprPtr value) {
             consume(")");
         } else if (match("[")) {
             node = make(Expression::Kind::Index, token); node->operands.push_back(std::move(value));
-            node->operands.push_back(expression()); consume("]");
+            if (match(":")) {
+                node->kind = Expression::Kind::BitExtract; node->text = "[:]";
+            } else {
+                node->operands.push_back(expression());
+                if (match(":")) {
+                    node->kind = Expression::Kind::BitExtract;
+                    node->operands.push_back(expression());
+                }
+            }
+            node->endToken = consume("]");
         } else if (match(".")) {
             auto member = name();
             node = make(Expression::Kind::Member, member, member.tokenstr); node->operands.push_back(std::move(value));

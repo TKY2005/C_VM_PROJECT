@@ -1,0 +1,1192 @@
+{
+  "schema": 2,
+  "previous_level": "O1",
+  "suite": "phase4",
+  "method": "Same source, production assembler and headless production CPU; checked results and callee-saved registers/SP/BP; VM instruction count includes the return sentinel; images include data, no placement gaps in these fixtures.",
+  "limitations": "Focused fixtures, not a general application speedup claim. VM instructions are not host wall-clock time. Compile timings include process startup and are informational. Historical results come from the saved executable, not inferred source estimates.",
+  "repetitions": 1,
+  "project_timeout_seconds": 60,
+  "compiler_sha256": {
+    "previous": "90ea40409c7e3e27a4f5e6a2ecf39b0e9d8ef4f5ef47b4e93340b760d009e541",
+    "new": "37d0d4f235693cb17e276886e1e9396c9e5302fe64b087aafa1ff9373d1af9a9"
+  },
+  "runner_sha256": "0e82bb61719c004fa271744390d500afadd19e590d2f7edd04cd34124c5444dc",
+  "benchmarks": [
+    {
+      "name": "Constants and dead branches",
+      "source": "int main(){int a=6,b=7,unused=123;if(a*b==42)return a*b+0;return unused;}",
+      "expected": 42,
+      "previous": {
+        "image_bytes": 20,
+        "instructions": 7,
+        "max_frame_bytes": 0,
+        "sum_frame_bytes": 0,
+        "compile_wall_ms_median": 125.765,
+        "sha256": "ea316337e994264a453942ce4198d0e172d54a71d156d75fd70f11021894a1c7"
+      },
+      "O0": {
+        "image_bytes": 169,
+        "instructions": 22,
+        "max_frame_bytes": 20,
+        "sum_frame_bytes": 20,
+        "compile_wall_ms_median": 948.037,
+        "sha256": "85321691aab34d742ce1df397f6e18d02c7d7b0ea7da5d5d4e8c6345480a530f"
+      },
+      "O1": {
+        "image_bytes": 20,
+        "instructions": 7,
+        "max_frame_bytes": 0,
+        "sum_frame_bytes": 0,
+        "compile_wall_ms_median": 76.135,
+        "sha256": "ea316337e994264a453942ce4198d0e172d54a71d156d75fd70f11021894a1c7"
+      },
+      "previous_O0": {
+        "image_bytes": 169,
+        "instructions": 22,
+        "max_frame_bytes": 20,
+        "sum_frame_bytes": 20,
+        "compile_wall_ms_median": 51.683,
+        "sha256": "85321691aab34d742ce1df397f6e18d02c7d7b0ea7da5d5d4e8c6345480a530f"
+      }
+    },
+    {
+      "name": "Scalar arithmetic loop",
+      "source": "int seed=3;int main(){int base=seed,n=0;for(int i=0;i<200;i++){n+=(i+base)*3;}return n;}",
+      "expected": 61500,
+      "previous": {
+        "image_bytes": 153,
+        "instructions": 1821,
+        "max_frame_bytes": 16,
+        "sum_frame_bytes": 16,
+        "compile_wall_ms_median": 58.074,
+        "sha256": "89633ea709354f27f9c6e2a8a8d8281004141fa9bf8b0eb9af91711fb8d7fd2e"
+      },
+      "O0": {
+        "image_bytes": 211,
+        "instructions": 3217,
+        "max_frame_bytes": 24,
+        "sum_frame_bytes": 24,
+        "compile_wall_ms_median": 45.917,
+        "sha256": "f85d4d037dbb506c636ef8e632151a053d2783a96a05d635900ccb1f20e81e31"
+      },
+      "O1": {
+        "image_bytes": 135,
+        "instructions": 1818,
+        "max_frame_bytes": 16,
+        "sum_frame_bytes": 16,
+        "compile_wall_ms_median": 66.1,
+        "sha256": "5d19e67f0398414cfaa682e684d4ddda439f55fc8679eb959f1a0890027f7fb5"
+      },
+      "previous_O0": {
+        "image_bytes": 211,
+        "instructions": 3217,
+        "max_frame_bytes": 24,
+        "sum_frame_bytes": 24,
+        "compile_wall_ms_median": 58.723,
+        "sha256": "f85d4d037dbb506c636ef8e632151a053d2783a96a05d635900ccb1f20e81e31"
+      }
+    },
+    {
+      "name": "Invariant arithmetic",
+      "source": "int seed=7;int main(){int a=seed,b=a+3,n=0;for(int i=0;i<200;i++){n+=a*b+i;}return n;}",
+      "expected": 33900,
+      "previous": {
+        "image_bytes": 193,
+        "instructions": 1627,
+        "max_frame_bytes": 16,
+        "sum_frame_bytes": 16,
+        "compile_wall_ms_median": 79.329,
+        "sha256": "d6486ad488171d5f94b72763c3d66ad19193404272d72ffe461792d5dcb2c338"
+      },
+      "O0": {
+        "image_bytes": 251,
+        "instructions": 3620,
+        "max_frame_bytes": 32,
+        "sum_frame_bytes": 32,
+        "compile_wall_ms_median": 62.874,
+        "sha256": "f2b7c6443336fc33405c05141eeb7aba176ac9fbe6b0114a95cbc5fab02168b6"
+      },
+      "O1": {
+        "image_bytes": 175,
+        "instructions": 1624,
+        "max_frame_bytes": 16,
+        "sum_frame_bytes": 16,
+        "compile_wall_ms_median": 88.6,
+        "sha256": "dc025f656ad34f161b23993eec2448cfa0800786db520e8ed5125447872f559c"
+      },
+      "previous_O0": {
+        "image_bytes": 251,
+        "instructions": 3620,
+        "max_frame_bytes": 32,
+        "sum_frame_bytes": 32,
+        "compile_wall_ms_median": 46.682,
+        "sha256": "f2b7c6443336fc33405c05141eeb7aba176ac9fbe6b0114a95cbc5fab02168b6"
+      }
+    },
+    {
+      "name": "Unsigned divide and remainder",
+      "source": "uint32 seed=11;uint32 main(){uint32 n=0,a=seed;for(uint32 i=0;i<200;i++){uint32 x=i*17+a;n+=x/8+x%8;}return n;}",
+      "expected": 43175,
+      "previous": {
+        "image_bytes": 193,
+        "instructions": 3223,
+        "max_frame_bytes": 20,
+        "sum_frame_bytes": 20,
+        "compile_wall_ms_median": 87.202,
+        "sha256": "b919b1804abe8b2e1d8a078c0d669c0eed584d2d7897f98f0095166541abf194"
+      },
+      "O0": {
+        "image_bytes": 285,
+        "instructions": 5218,
+        "max_frame_bytes": 36,
+        "sum_frame_bytes": 36,
+        "compile_wall_ms_median": 63.223,
+        "sha256": "c16c21de2e4219a0e934fe470dc566d394cd546e6c5a114e8f6aa2cc60a48ddc"
+      },
+      "O1": {
+        "image_bytes": 175,
+        "instructions": 3220,
+        "max_frame_bytes": 20,
+        "sum_frame_bytes": 20,
+        "compile_wall_ms_median": 218.335,
+        "sha256": "fca25f308b727aaf805625cbb6328fa1efba284a244a1d25a27c8bba45c50c7c"
+      },
+      "previous_O0": {
+        "image_bytes": 285,
+        "instructions": 5218,
+        "max_frame_bytes": 36,
+        "sum_frame_bytes": 36,
+        "compile_wall_ms_median": 222.667,
+        "sha256": "c16c21de2e4219a0e934fe470dc566d394cd546e6c5a114e8f6aa2cc60a48ddc"
+      }
+    },
+    {
+      "name": "Tiny function calls",
+      "source": "int step(int x){return x*3+1;}int main(){int n=0;for(int i=0;i<200;i++)n+=step(i);return n;}",
+      "expected": 59900,
+      "previous": {
+        "image_bytes": 157,
+        "instructions": 1820,
+        "max_frame_bytes": 12,
+        "sum_frame_bytes": 12,
+        "compile_wall_ms_median": 99.185,
+        "sha256": "c01f845dee1da3f51367e41f321c06fdd95c0957586b12b6cb1333f2007a271f"
+      },
+      "O0": {
+        "image_bytes": 213,
+        "instructions": 4615,
+        "max_frame_bytes": 16,
+        "sum_frame_bytes": 16,
+        "compile_wall_ms_median": 115.553,
+        "sha256": "80fd68664a85ae6fc586eb2551377d562e5c61c35464dad27d4848eec6a2f399"
+      },
+      "O1": {
+        "image_bytes": 139,
+        "instructions": 1817,
+        "max_frame_bytes": 12,
+        "sum_frame_bytes": 12,
+        "compile_wall_ms_median": 67.346,
+        "sha256": "4c5cd7cd1b1c224f4a6e99926f94e41473de80b95ed691a1da079c641bb2404f"
+      },
+      "previous_O0": {
+        "image_bytes": 213,
+        "instructions": 4615,
+        "max_frame_bytes": 16,
+        "sum_frame_bytes": 16,
+        "compile_wall_ms_median": 49.61,
+        "sha256": "80fd68664a85ae6fc586eb2551377d562e5c61c35464dad27d4848eec6a2f399"
+      }
+    },
+    {
+      "name": "Private aggregate",
+      "source": "struct Pair{int x,y;}int seed=20;int main(){int x=seed;Pair p={x,x+2};return p.x+p.y;}",
+      "expected": 42,
+      "previous": {
+        "image_bytes": 79,
+        "instructions": 14,
+        "max_frame_bytes": 8,
+        "sum_frame_bytes": 8,
+        "compile_wall_ms_median": 63.889,
+        "sha256": "9026fea7d62f457d5988c7d7974094346e445fcbb9c79196932509180585bdf4"
+      },
+      "O0": {
+        "image_bytes": 248,
+        "instructions": 86,
+        "max_frame_bytes": 32,
+        "sum_frame_bytes": 32,
+        "compile_wall_ms_median": 46.348,
+        "sha256": "777ae8d7ac468bd90ccef35b08cd7c6ee9e5308942a46f7fcf8a3803b4d68c07"
+      },
+      "O1": {
+        "image_bytes": 79,
+        "instructions": 14,
+        "max_frame_bytes": 8,
+        "sum_frame_bytes": 8,
+        "compile_wall_ms_median": 57.631,
+        "sha256": "9026fea7d62f457d5988c7d7974094346e445fcbb9c79196932509180585bdf4"
+      },
+      "previous_O0": {
+        "image_bytes": 248,
+        "instructions": 86,
+        "max_frame_bytes": 32,
+        "sum_frame_bytes": 32,
+        "compile_wall_ms_median": 52.125,
+        "sha256": "777ae8d7ac468bd90ccef35b08cd7c6ee9e5308942a46f7fcf8a3803b4d68c07"
+      }
+    },
+    {
+      "name": "Array sum",
+      "source": "int[32] a={1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32};int main(){int n=0;for(int pass=0;pass<20;pass++){for(int i=0;i<32;i++)n+=a[i];}return n;}",
+      "expected": 10560,
+      "previous": {
+        "image_bytes": 322,
+        "instructions": 4739,
+        "max_frame_bytes": 16,
+        "sum_frame_bytes": 16,
+        "compile_wall_ms_median": 95.963,
+        "sha256": "9587bb3b8cedbedb437cd8dd15e1cfdb9d720c86ab9a8073290b9dbff567947b"
+      },
+      "O0": {
+        "image_bytes": 371,
+        "instructions": 9815,
+        "max_frame_bytes": 24,
+        "sum_frame_bytes": 24,
+        "compile_wall_ms_median": 63.127,
+        "sha256": "3b6008538cf363f4089a5ebdd738bbca21c244286cfab5b83ba5e3c0fca47c05"
+      },
+      "O1": {
+        "image_bytes": 284,
+        "instructions": 4038,
+        "max_frame_bytes": 16,
+        "sum_frame_bytes": 16,
+        "compile_wall_ms_median": 93.075,
+        "sha256": "75bc2b8b1bf31348bcbf9ad50f7a9a7098c03101a513e802cccd9ea4198d7735"
+      },
+      "previous_O0": {
+        "image_bytes": 371,
+        "instructions": 9815,
+        "max_frame_bytes": 24,
+        "sum_frame_bytes": 24,
+        "compile_wall_ms_median": 66.764,
+        "sha256": "3b6008538cf363f4089a5ebdd738bbca21c244286cfab5b83ba5e3c0fca47c05"
+      }
+    },
+    {
+      "name": "Bubble sort",
+      "source": "uint32[12] a={2000000,100,50,250,130,500,200,5500,0,0,2,1000000};int main(){for(int end=11;end>0;end--){for(int i=0;i<end;i++){if(a[i]>a[i+1]){uint32 t=a[i];a[i]=a[i+1];a[i+1]=t;}}}for(int i=1;i<12;i++){if(a[i-1]>a[i])return 0;}return a[0]+a[11];}",
+      "expected": 2000000,
+      "previous": {
+        "image_bytes": 516,
+        "instructions": 2305,
+        "max_frame_bytes": 60,
+        "sum_frame_bytes": 60,
+        "compile_wall_ms_median": 172.596,
+        "sha256": "d2349d5f528ca9cce8aeae44d70d0139d0de048fc2e6aed5418bea2562c09844"
+      },
+      "O0": {
+        "image_bytes": 792,
+        "instructions": 2956,
+        "max_frame_bytes": 84,
+        "sum_frame_bytes": 84,
+        "compile_wall_ms_median": 77.495,
+        "sha256": "4c7881afe06a7f8ed255e18fbb9acc5f2850df30ad955e64d0c5d88b4dfce877"
+      },
+      "O1": {
+        "image_bytes": 428,
+        "instructions": 1967,
+        "max_frame_bytes": 56,
+        "sum_frame_bytes": 56,
+        "compile_wall_ms_median": 198.034,
+        "sha256": "5ba0dfa7d2a684f92a7c9ea66c570bd6dd593899afa39fbda03f6d96e97f1a5a"
+      },
+      "previous_O0": {
+        "image_bytes": 792,
+        "instructions": 2956,
+        "max_frame_bytes": 84,
+        "sum_frame_bytes": 84,
+        "compile_wall_ms_median": 150.51,
+        "sha256": "4c7881afe06a7f8ed255e18fbb9acc5f2850df30ad955e64d0c5d88b4dfce877"
+      }
+    },
+    {
+      "name": "Float loop control",
+      "source": "int main(){float32 a=1.25,b=1.5;for(int i=0;i<40;i++)a+=b;return (int)a;}",
+      "expected": 61,
+      "previous": {
+        "image_bytes": 152,
+        "instructions": 377,
+        "max_frame_bytes": 16,
+        "sum_frame_bytes": 16,
+        "compile_wall_ms_median": 119.112,
+        "sha256": "4e4c92540bf346f079a34259bdfec20fffc6f12598c5430cda481cef39fab737"
+      },
+      "O0": {
+        "image_bytes": 158,
+        "instructions": 417,
+        "max_frame_bytes": 16,
+        "sum_frame_bytes": 16,
+        "compile_wall_ms_median": 75.7,
+        "sha256": "eef32cacfcaa9ac3a441923eb19818107d705d99246b8c5af03f3f08ac21ebb6"
+      },
+      "O1": {
+        "image_bytes": 128,
+        "instructions": 332,
+        "max_frame_bytes": 16,
+        "sum_frame_bytes": 16,
+        "compile_wall_ms_median": 76.108,
+        "sha256": "98e6dce5e96e32d7ab356f87a278f104fd756d4cac783f4b13b114c69357b6ac"
+      },
+      "previous_O0": {
+        "image_bytes": 158,
+        "instructions": 417,
+        "max_frame_bytes": 16,
+        "sum_frame_bytes": 16,
+        "compile_wall_ms_median": 59.475,
+        "sha256": "eef32cacfcaa9ac3a441923eb19818107d705d99246b8c5af03f3f08ac21ebb6"
+      }
+    },
+    {
+      "name": "Packed-array stride",
+      "source": "struct P{uint8 tag;int value;}P[8] a={{1,2},{2,3},{3,4},{4,5},{5,6},{6,7},{7,8},{8,9}};int main(){int n=0;for(int pass=0;pass<20;pass++){for(int i=0;i<8;i++)n+=a[i].value;}return n;}",
+      "expected": 880,
+      "previous": {
+        "image_bytes": 278,
+        "instructions": 1723,
+        "max_frame_bytes": 24,
+        "sum_frame_bytes": 24,
+        "compile_wall_ms_median": 90.374,
+        "sha256": "32bccb009e280f156bc8084e026a090e1679ddbc68a2d3e689e3b828fbfe5c2c"
+      },
+      "O0": {
+        "image_bytes": 311,
+        "instructions": 3097,
+        "max_frame_bytes": 28,
+        "sum_frame_bytes": 28,
+        "compile_wall_ms_median": 50.315,
+        "sha256": "bee36524299ee69fce7370e1bb1ecc69052424a5eac7ec7b65af5de2999eecd5"
+      },
+      "O1": {
+        "image_bytes": 239,
+        "instructions": 1500,
+        "max_frame_bytes": 24,
+        "sum_frame_bytes": 24,
+        "compile_wall_ms_median": 87.779,
+        "sha256": "549597e16a55d21d1d028b7c75091d891e35ecea060ad0ffbfad50280d560ad5"
+      },
+      "previous_O0": {
+        "image_bytes": 311,
+        "instructions": 3097,
+        "max_frame_bytes": 28,
+        "sum_frame_bytes": 28,
+        "compile_wall_ms_median": 52.011,
+        "sha256": "bee36524299ee69fce7370e1bb1ecc69052424a5eac7ec7b65af5de2999eecd5"
+      }
+    },
+    {
+      "name": "Inline assembly barrier",
+      "source": "int main(){int x=20;__asm {add x,22}\nreturn x;}",
+      "expected": 42,
+      "previous": {
+        "image_bytes": 92,
+        "instructions": 17,
+        "max_frame_bytes": 52,
+        "sum_frame_bytes": 52,
+        "compile_wall_ms_median": 71.687,
+        "sha256": "1fac0bc56a795e91521d521b11ab47e7d88a2fe9b57435d288e9862169251617"
+      },
+      "O0": {
+        "image_bytes": 133,
+        "instructions": 25,
+        "max_frame_bytes": 32,
+        "sum_frame_bytes": 32,
+        "compile_wall_ms_median": 74.389,
+        "sha256": "ea330712b8742b30cddbfadabe790c4a6f7ac94df9119dce432c47783244d957"
+      },
+      "O1": {
+        "image_bytes": 92,
+        "instructions": 17,
+        "max_frame_bytes": 52,
+        "sum_frame_bytes": 52,
+        "compile_wall_ms_median": 87.461,
+        "sha256": "1fac0bc56a795e91521d521b11ab47e7d88a2fe9b57435d288e9862169251617"
+      },
+      "previous_O0": {
+        "image_bytes": 133,
+        "instructions": 25,
+        "max_frame_bytes": 32,
+        "sum_frame_bytes": 32,
+        "compile_wall_ms_median": 142.211,
+        "sha256": "ea330712b8742b30cddbfadabe790c4a6f7ac94df9119dce432c47783244d957"
+      }
+    },
+    {
+      "name": "Parameter arithmetic",
+      "source": "int seed=3;int f(int x,int n){int r=0;for(int i=0;i<n;i++){x=x*3+1;r+=x^(i+7);}return r;}int main(){return f(seed,80);}",
+      "expected": 897554448,
+      "previous": {
+        "image_bytes": 239,
+        "instructions": 1230,
+        "max_frame_bytes": 16,
+        "sum_frame_bytes": 16,
+        "compile_wall_ms_median": 218.401,
+        "sha256": "03672093b10ce7ffe380de958a72bd07fff60eaf27a56185ec4bb3348be2b668"
+      },
+      "O0": {
+        "image_bytes": 307,
+        "instructions": 2028,
+        "max_frame_bytes": 28,
+        "sum_frame_bytes": 28,
+        "compile_wall_ms_median": 115.577,
+        "sha256": "d8ca6bd5a8733278f89ca9cba21c677bc9bfb4fb98e0fbd5d203db3eb2af1c08"
+      },
+      "O1": {
+        "image_bytes": 221,
+        "instructions": 1227,
+        "max_frame_bytes": 16,
+        "sum_frame_bytes": 16,
+        "compile_wall_ms_median": 249.004,
+        "sha256": "e4a70c54d778bfc717f2f5e086a87de936515dda2461ab28d1fdfcd6fd99871d"
+      },
+      "previous_O0": {
+        "image_bytes": 307,
+        "instructions": 2028,
+        "max_frame_bytes": 28,
+        "sum_frame_bytes": 28,
+        "compile_wall_ms_median": 66.755,
+        "sha256": "d8ca6bd5a8733278f89ca9cba21c677bc9bfb4fb98e0fbd5d203db3eb2af1c08"
+      }
+    },
+    {
+      "name": "Registers across calls",
+      "source": "int g=3;int step(int x){g+=x;return g*3;}int main(){int n=0;for(int i=0;i<100;i++)n+=step(i)+i;return n;}",
+      "expected": 505800,
+      "previous": {
+        "image_bytes": 192,
+        "instructions": 1119,
+        "max_frame_bytes": 12,
+        "sum_frame_bytes": 12,
+        "compile_wall_ms_median": 109.401,
+        "sha256": "3211ff8bde04a92bec3bac6487acb1e69e6913cb389a73b396225570d4e2ee83"
+      },
+      "O0": {
+        "image_bytes": 281,
+        "instructions": 3115,
+        "max_frame_bytes": 20,
+        "sum_frame_bytes": 24,
+        "compile_wall_ms_median": 44.437,
+        "sha256": "bab99bff65661fa1324558b609e8d32a3644d0813c739d7a8b9b115287b6ebdf"
+      },
+      "O1": {
+        "image_bytes": 174,
+        "instructions": 1116,
+        "max_frame_bytes": 12,
+        "sum_frame_bytes": 12,
+        "compile_wall_ms_median": 67.748,
+        "sha256": "431600ddf7d6554c1443218c6d5306caa88dfd5ebbdf861153d8f648aee0d49d"
+      },
+      "previous_O0": {
+        "image_bytes": 281,
+        "instructions": 3115,
+        "max_frame_bytes": 20,
+        "sum_frame_bytes": 24,
+        "compile_wall_ms_median": 72.6,
+        "sha256": "bab99bff65661fa1324558b609e8d32a3644d0813c739d7a8b9b115287b6ebdf"
+      }
+    },
+    {
+      "name": "Recursive parameters",
+      "source": "int seed=3;int f(int n,int k){if(n==0)return k;int a=k+n,b=k*n,c=k^n;return f(n-1,k+1)+a+b+c;}int main(){return f(20,seed);}",
+      "expected": 2775,
+      "previous": {
+        "image_bytes": 263,
+        "instructions": 620,
+        "max_frame_bytes": 20,
+        "sum_frame_bytes": 20,
+        "compile_wall_ms_median": 70.413,
+        "sha256": "88cf4962482767dfd095dcf663a8bb4f8a4fd451cc3a1f95b260eab4b12f3091"
+      },
+      "O0": {
+        "image_bytes": 383,
+        "instructions": 921,
+        "max_frame_bytes": 44,
+        "sum_frame_bytes": 44,
+        "compile_wall_ms_median": 59.267,
+        "sha256": "a559fb6feb03af62542878f6f431b3754d9750d1b13443371a4e8376b7f4400b"
+      },
+      "O1": {
+        "image_bytes": 263,
+        "instructions": 620,
+        "max_frame_bytes": 20,
+        "sum_frame_bytes": 20,
+        "compile_wall_ms_median": 86.656,
+        "sha256": "88cf4962482767dfd095dcf663a8bb4f8a4fd451cc3a1f95b260eab4b12f3091"
+      },
+      "previous_O0": {
+        "image_bytes": 383,
+        "instructions": 921,
+        "max_frame_bytes": 44,
+        "sum_frame_bytes": 44,
+        "compile_wall_ms_median": 60.877,
+        "sha256": "a559fb6feb03af62542878f6f431b3754d9750d1b13443371a4e8376b7f4400b"
+      }
+    },
+    {
+      "name": "Packed aggregate copies",
+      "source": "struct S{uint8[23] a;}int sum(S* p){int n=0;for(int i=0;i<23;i++)n+=p.a[i];return n;}int main(){S a={{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23}};S b=a;a.a[0]=99;return sum(&b);}",
+      "expected": 276,
+      "previous": {
+        "image_bytes": 713,
+        "instructions": 366,
+        "max_frame_bytes": 100,
+        "sum_frame_bytes": 120,
+        "compile_wall_ms_median": 117.037,
+        "sha256": "f5968389c7525bfa64ae5d0090b7eda504cd42c185a4ec752a8ebf9de792f9d9"
+      },
+      "O0": {
+        "image_bytes": 1627,
+        "instructions": 1219,
+        "max_frame_bytes": 188,
+        "sum_frame_bytes": 216,
+        "compile_wall_ms_median": 103.546,
+        "sha256": "6b11f35586ffd4aefcd44449a1b0e2a2c0a0f7c264d48ab27f7aaba5ce40360d"
+      },
+      "O1": {
+        "image_bytes": 570,
+        "instructions": 290,
+        "max_frame_bytes": 100,
+        "sum_frame_bytes": 144,
+        "compile_wall_ms_median": 119.904,
+        "sha256": "8bf0e4ea46e4e12d33ee8c12c35c69a7bfcd1d5c99b0f3a483cc93d78de61092"
+      },
+      "previous_O0": {
+        "image_bytes": 1627,
+        "instructions": 1219,
+        "max_frame_bytes": 188,
+        "sum_frame_bytes": 216,
+        "compile_wall_ms_median": 92.911,
+        "sha256": "6b11f35586ffd4aefcd44449a1b0e2a2c0a0f7c264d48ab27f7aaba5ce40360d"
+      }
+    },
+    {
+      "name": "Private zero initialization",
+      "source": "int sum(int* p,int n){int r=0;for(int i=0;i<n;i++)r+=p[i];return r;}int main(){int[64] a={};return sum(a,64);}",
+      "expected": 0,
+      "previous": {
+        "image_bytes": 234,
+        "instructions": 806,
+        "max_frame_bytes": 260,
+        "sum_frame_bytes": 308,
+        "compile_wall_ms_median": 62.872,
+        "sha256": "1dd2d62af0bc8573963e68143d525dc9e97b856b77a11a57fb4037b93ed5a62a"
+      },
+      "O0": {
+        "image_bytes": 351,
+        "instructions": 2920,
+        "max_frame_bytes": 260,
+        "sum_frame_bytes": 292,
+        "compile_wall_ms_median": 51.839,
+        "sha256": "1c20dfa39a93ce732fe4eafae1f578e6c1d39713a9e7f6c4c0bce161d77f332b"
+      },
+      "O1": {
+        "image_bytes": 178,
+        "instructions": 671,
+        "max_frame_bytes": 260,
+        "sum_frame_bytes": 304,
+        "compile_wall_ms_median": 64.986,
+        "sha256": "ed7a4f40a5c8290733b53bca4c119d9d458700a9cf028945087dc04d1d9648e9"
+      },
+      "previous_O0": {
+        "image_bytes": 351,
+        "instructions": 2920,
+        "max_frame_bytes": 260,
+        "sum_frame_bytes": 292,
+        "compile_wall_ms_median": 165.889,
+        "sha256": "1c20dfa39a93ce732fe4eafae1f578e6c1d39713a9e7f6c4c0bce161d77f332b"
+      }
+    },
+    {
+      "name": "Register expression chains",
+      "source": "int seed=3;int main(){int a=seed,n=0;for(int i=0;i<100;i++)n+=((i+a)*3+1)*2;return n;}",
+      "expected": 31700,
+      "previous": {
+        "image_bytes": 167,
+        "instructions": 1121,
+        "max_frame_bytes": 16,
+        "sum_frame_bytes": 16,
+        "compile_wall_ms_median": 132.283,
+        "sha256": "b28938501e02c1c6ee9d7dc41a38a9716d149e6af292dcd2203db8dfbbd0ab73"
+      },
+      "O0": {
+        "image_bytes": 225,
+        "instructions": 1817,
+        "max_frame_bytes": 24,
+        "sum_frame_bytes": 24,
+        "compile_wall_ms_median": 80.748,
+        "sha256": "530cb49b625bb3a814536e8255c10d22e52df07239ef4f557f9e39ee5cacfbb3"
+      },
+      "O1": {
+        "image_bytes": 149,
+        "instructions": 1118,
+        "max_frame_bytes": 16,
+        "sum_frame_bytes": 16,
+        "compile_wall_ms_median": 126.467,
+        "sha256": "b71d4faf2f6dff235c854806520a3f0a0d16548e9f8fcde54368698a4ed18494"
+      },
+      "previous_O0": {
+        "image_bytes": 225,
+        "instructions": 1817,
+        "max_frame_bytes": 24,
+        "sum_frame_bytes": 24,
+        "compile_wall_ms_median": 52.953,
+        "sha256": "530cb49b625bb3a814536e8255c10d22e52df07239ef4f557f9e39ee5cacfbb3"
+      }
+    },
+    {
+      "name": "Dead private stores",
+      "source": "int seed=1;int main(){float32 unused=1.0;if(seed)unused=2.0;else unused=3.0;return 42;}",
+      "expected": 42,
+      "previous": {
+        "image_bytes": 32,
+        "instructions": 8,
+        "max_frame_bytes": 0,
+        "sum_frame_bytes": 0,
+        "compile_wall_ms_median": 68.854,
+        "sha256": "6dcd9a7db9f1fb18b69b2b3aa82249ba7114c2b141cd3e80a073399eafb2504e"
+      },
+      "O0": {
+        "image_bytes": 105,
+        "instructions": 14,
+        "max_frame_bytes": 4,
+        "sum_frame_bytes": 4,
+        "compile_wall_ms_median": 60.409,
+        "sha256": "757d4cc42f598b650dee2f5d9ec90a977d84d8dae61eba450c3b334c25790836"
+      },
+      "O1": {
+        "image_bytes": 32,
+        "instructions": 8,
+        "max_frame_bytes": 0,
+        "sum_frame_bytes": 0,
+        "compile_wall_ms_median": 64.97,
+        "sha256": "6dcd9a7db9f1fb18b69b2b3aa82249ba7114c2b141cd3e80a073399eafb2504e"
+      },
+      "previous_O0": {
+        "image_bytes": 105,
+        "instructions": 14,
+        "max_frame_bytes": 4,
+        "sum_frame_bytes": 4,
+        "compile_wall_ms_median": 42.857,
+        "sha256": "757d4cc42f598b650dee2f5d9ec90a977d84d8dae61eba450c3b334c25790836"
+      }
+    },
+    {
+      "name": "Branch and phi cleanup",
+      "source": "int seed=1;int main(){int n=3,a=seed;for(int i=0;i<100;i++){if((i+a)&1)n+=i;else if(i&2)n-=i;else n^=i;}return n;}",
+      "expected": 769,
+      "previous": {
+        "image_bytes": 194,
+        "instructions": 1296,
+        "max_frame_bytes": 12,
+        "sum_frame_bytes": 12,
+        "compile_wall_ms_median": 102.411,
+        "sha256": "dabf7a86f566c42059381ab99826a828b95bd16804959bc0259ce461f66121ff"
+      },
+      "O0": {
+        "image_bytes": 360,
+        "instructions": 2142,
+        "max_frame_bytes": 28,
+        "sum_frame_bytes": 28,
+        "compile_wall_ms_median": 61.571,
+        "sha256": "f2260a8d6a4dc20cf42cf3942c0d4118bbfbb560493a0c35caeefe8c2b8e6add"
+      },
+      "O1": {
+        "image_bytes": 167,
+        "instructions": 1293,
+        "max_frame_bytes": 12,
+        "sum_frame_bytes": 12,
+        "compile_wall_ms_median": 88.173,
+        "sha256": "0ef224a4849c4fafbfa862d668b052dfdc946265c629487b0a1cec0c5c51b33a"
+      },
+      "previous_O0": {
+        "image_bytes": 360,
+        "instructions": 2142,
+        "max_frame_bytes": 28,
+        "sum_frame_bytes": 28,
+        "compile_wall_ms_median": 52.964,
+        "sha256": "f2260a8d6a4dc20cf42cf3942c0d4118bbfbb560493a0c35caeefe8c2b8e6add"
+      }
+    },
+    {
+      "name": "Affine array neighbors",
+      "source": "int[32] a={1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32};int main(){int n=0;for(int pass=0;pass<20;pass++)for(int i=0;i<31;i++)n+=a[i]+a[i+1];return n;}",
+      "expected": 20460,
+      "previous": {
+        "image_bytes": 365,
+        "instructions": 8321,
+        "max_frame_bytes": 20,
+        "sum_frame_bytes": 20,
+        "compile_wall_ms_median": 80.547,
+        "sha256": "b0556ecff5f77659b4dab05b54a9c3933216ae1e2c9fe44873cd227815dc5389"
+      },
+      "O0": {
+        "image_bytes": 442,
+        "instructions": 15095,
+        "max_frame_bytes": 36,
+        "sum_frame_bytes": 36,
+        "compile_wall_ms_median": 52.101,
+        "sha256": "0de286d6660a848e7d841d2398993bbcc07feb5fc35e26dd7239b89b3c88b657"
+      },
+      "O1": {
+        "image_bytes": 326,
+        "instructions": 7638,
+        "max_frame_bytes": 20,
+        "sum_frame_bytes": 20,
+        "compile_wall_ms_median": 178.947,
+        "sha256": "7c5010043321a0cc2be472d114bb441a26845cccfc9e2c47dcc748028e7436e3"
+      },
+      "previous_O0": {
+        "image_bytes": 442,
+        "instructions": 15095,
+        "max_frame_bytes": 36,
+        "sum_frame_bytes": 36,
+        "compile_wall_ms_median": 50.136,
+        "sha256": "0de286d6660a848e7d841d2398993bbcc07feb5fc35e26dd7239b89b3c88b657"
+      }
+    },
+    {
+      "name": "Nonnegative signed arithmetic",
+      "source": "uint16 seed=1023;int main(){int x=seed,n=0;for(int i=0;i<200;i++)n+=x/8+x%8+(x>>3)+i;return n;}",
+      "expected": 72100,
+      "previous": {
+        "image_bytes": 220,
+        "instructions": 3226,
+        "max_frame_bytes": 24,
+        "sum_frame_bytes": 24,
+        "compile_wall_ms_median": 180.13,
+        "sha256": "3b1a715193daf8f98a7b02bc527609f0c3bcd602407d909a83ff4b57e5aeb491"
+      },
+      "O0": {
+        "image_bytes": 485,
+        "instructions": 9621,
+        "max_frame_bytes": 48,
+        "sum_frame_bytes": 48,
+        "compile_wall_ms_median": 80.625,
+        "sha256": "b62f4774a7c369a81bf1fb2c79bce8a1fca5e4feddfe015f1338f24f94f266d4"
+      },
+      "O1": {
+        "image_bytes": 199,
+        "instructions": 3222,
+        "max_frame_bytes": 24,
+        "sum_frame_bytes": 24,
+        "compile_wall_ms_median": 75.238,
+        "sha256": "581115ef774f703be6177d035bdc8c90f95d7bc4336ba61eb9ef2660c770d541"
+      },
+      "previous_O0": {
+        "image_bytes": 485,
+        "instructions": 9621,
+        "max_frame_bytes": 48,
+        "sum_frame_bytes": 48,
+        "compile_wall_ms_median": 53.208,
+        "sha256": "b62f4774a7c369a81bf1fb2c79bce8a1fca5e4feddfe015f1338f24f94f266d4"
+      }
+    },
+    {
+      "name": "Conditional invariant loop",
+      "source": "int seed=7;int main(){int a=seed,n=0;if(a>0)for(int i=0;i<100;i++)n+=(a+3)*(a+5)+i;return n;}",
+      "expected": 16950,
+      "previous": {
+        "image_bytes": 250,
+        "instructions": 834,
+        "max_frame_bytes": 20,
+        "sum_frame_bytes": 20,
+        "compile_wall_ms_median": 70.082,
+        "sha256": "e863279b8f4fdf0e5361b91e96729acb1f9da5363bb689f116ad6258626750a9"
+      },
+      "O0": {
+        "image_bytes": 293,
+        "instructions": 2220,
+        "max_frame_bytes": 32,
+        "sum_frame_bytes": 32,
+        "compile_wall_ms_median": 56.052,
+        "sha256": "13807ec5fb53e461be5e8a6d63a96fff7c71e39ab71dd9b09195a9fb392a4dbd"
+      },
+      "O1": {
+        "image_bytes": 219,
+        "instructions": 829,
+        "max_frame_bytes": 20,
+        "sum_frame_bytes": 20,
+        "compile_wall_ms_median": 78.006,
+        "sha256": "1fbd25d8df48f14c82a4fac2f701c0b9e6a3aa221043c923617e44c8c9ea920a"
+      },
+      "previous_O0": {
+        "image_bytes": 293,
+        "instructions": 2220,
+        "max_frame_bytes": 32,
+        "sum_frame_bytes": 32,
+        "compile_wall_ms_median": 71.586,
+        "sha256": "13807ec5fb53e461be5e8a6d63a96fff7c71e39ab71dd9b09195a9fb392a4dbd"
+      }
+    },
+    {
+      "name": "Induction product stores",
+      "source": "uint32[64] a;int main(){for(int i=0;i<64;i++)a[i]=i*17;int n=0;for(int i=0;i<64;i++)n+=a[i];return n;}",
+      "expected": 34272,
+      "previous": {
+        "image_bytes": 476,
+        "instructions": 1435,
+        "max_frame_bytes": 48,
+        "sum_frame_bytes": 48,
+        "compile_wall_ms_median": 83.421,
+        "sha256": "fee115cf14b32b9723f75fc6f8d47febcd4a075a5e8a5a9122155bca97d524ae"
+      },
+      "O0": {
+        "image_bytes": 570,
+        "instructions": 1878,
+        "max_frame_bytes": 32,
+        "sum_frame_bytes": 32,
+        "compile_wall_ms_median": 51.01,
+        "sha256": "ac981d4b5833c7c245853428374f8cd9a0e47d354e0e209f95a5189caff84999"
+      },
+      "O1": {
+        "image_bytes": 408,
+        "instructions": 1042,
+        "max_frame_bytes": 44,
+        "sum_frame_bytes": 44,
+        "compile_wall_ms_median": 96.27,
+        "sha256": "9671cb9e64b380fd170aab9d3d17c66bd5f6dfb939aadafb91a500287a02e05f"
+      },
+      "previous_O0": {
+        "image_bytes": 570,
+        "instructions": 1878,
+        "max_frame_bytes": 32,
+        "sum_frame_bytes": 32,
+        "compile_wall_ms_median": 47.752,
+        "sha256": "ac981d4b5833c7c245853428374f8cd9a0e47d354e0e209f95a5189caff84999"
+      }
+    },
+    {
+      "name": "Framebuffer pixel helper",
+      "source": "uint32[128] pixels;uint32* width=0x60000;void setpix(uint32 x,uint32 y,uint32 color){pixels[y*(*width)+x]=color;}int main(){*width=8;for(uint32 y=0;y<16;y++)for(uint32 x=0;x<8;x++)setpix(x,y,x+y*8);int n=0;for(int i=0;i<128;i++)n+=pixels[i];return n;}",
+      "expected": 8128,
+      "previous": {
+        "image_bytes": 953,
+        "instructions": 3518,
+        "max_frame_bytes": 56,
+        "sum_frame_bytes": 64,
+        "compile_wall_ms_median": 126.104,
+        "sha256": "eacdab6162ba45aa803628d7e0b6b213a4c46292604267b397b94db6464f519b"
+      },
+      "O0": {
+        "image_bytes": 1128,
+        "instructions": 8153,
+        "max_frame_bytes": 44,
+        "sum_frame_bytes": 68,
+        "compile_wall_ms_median": 65.586,
+        "sha256": "4528fdf9f6c86af80692e76d032534ef5b5d6c788b3e7ba084551460be2a0d30"
+      },
+      "O1": {
+        "image_bytes": 880,
+        "instructions": 2935,
+        "max_frame_bytes": 52,
+        "sum_frame_bytes": 60,
+        "compile_wall_ms_median": 186.373,
+        "sha256": "31d6132d087308f924893e2c10ae3cd0435ab8c8c1064faa9960a6dc0ac0a5b8"
+      },
+      "previous_O0": {
+        "image_bytes": 1128,
+        "instructions": 8153,
+        "max_frame_bytes": 44,
+        "sum_frame_bytes": 68,
+        "compile_wall_ms_median": 114.022,
+        "sha256": "4528fdf9f6c86af80692e76d032534ef5b5d6c788b3e7ba084551460be2a0d30"
+      }
+    },
+    {
+      "name": "Cold parameter allocation",
+      "source": "int seed=7;int f(int x){if(x==0)return 1;return x*x+x;}int main(){return f(seed);}",
+      "expected": 56,
+      "previous": {
+        "image_bytes": 104,
+        "instructions": 19,
+        "max_frame_bytes": 0,
+        "sum_frame_bytes": 0,
+        "compile_wall_ms_median": 100.486,
+        "sha256": "535428c649d1bbf76437e852d9a205f0d128cca7c7e3580739bbc7cea436a5e2"
+      },
+      "O0": {
+        "image_bytes": 167,
+        "instructions": 28,
+        "max_frame_bytes": 8,
+        "sum_frame_bytes": 8,
+        "compile_wall_ms_median": 65.01,
+        "sha256": "d49d6175708fdbc2d1b697714516829bb6a0fe916e72c423e7b08bd143d96d4c"
+      },
+      "O1": {
+        "image_bytes": 104,
+        "instructions": 19,
+        "max_frame_bytes": 0,
+        "sum_frame_bytes": 0,
+        "compile_wall_ms_median": 97.664,
+        "sha256": "535428c649d1bbf76437e852d9a205f0d128cca7c7e3580739bbc7cea436a5e2"
+      },
+      "previous_O0": {
+        "image_bytes": 167,
+        "instructions": 28,
+        "max_frame_bytes": 8,
+        "sum_frame_bytes": 8,
+        "compile_wall_ms_median": 51.752,
+        "sha256": "d49d6175708fdbc2d1b697714516829bb6a0fe916e72c423e7b08bd143d96d4c"
+      }
+    },
+    {
+      "name": "Cold phi edge copies",
+      "source": "int seed=7;int f(int x,int y,int flag){int a=x;if(flag)a=y;return a*a+a;}int main(){return f(seed,3,0);}",
+      "expected": 56,
+      "previous": {
+        "image_bytes": 139,
+        "instructions": 26,
+        "max_frame_bytes": 4,
+        "sum_frame_bytes": 4,
+        "compile_wall_ms_median": 65.694,
+        "sha256": "482e9a56e843fde0748914647ce8c3edd7beb2bff3ae7cf5856e3c179db9d66f"
+      },
+      "O0": {
+        "image_bytes": 204,
+        "instructions": 32,
+        "max_frame_bytes": 12,
+        "sum_frame_bytes": 12,
+        "compile_wall_ms_median": 72.087,
+        "sha256": "fbdf4feb771239e1f444358d4d01f99c7cf9a4fee60c1c9bbe4496dd63d5d13c"
+      },
+      "O1": {
+        "image_bytes": 127,
+        "instructions": 26,
+        "max_frame_bytes": 4,
+        "sum_frame_bytes": 4,
+        "compile_wall_ms_median": 61.569,
+        "sha256": "704a2361899fa67d18434fcbb1526335ccd3fbc2791d35701e6445b2b0ac23cb"
+      },
+      "previous_O0": {
+        "image_bytes": 204,
+        "instructions": 32,
+        "max_frame_bytes": 12,
+        "sum_frame_bytes": 12,
+        "compile_wall_ms_median": 46.626,
+        "sha256": "fbdf4feb771239e1f444358d4d01f99c7cf9a4fee60c1c9bbe4496dd63d5d13c"
+      }
+    },
+    {
+      "name": "Packed affine neighbors",
+      "source": "struct P{uint8 tag;int x;}P[8] a={{1,2},{2,3},{3,4},{4,5},{5,6},{6,7},{7,8},{8,9}};int main(){int n=0;for(int pass=0;pass<20;pass++)for(int i=0;i<7;i++)n+=a[i].x+a[i+1].x;return n;}",
+      "expected": 1540,
+      "previous": {
+        "image_bytes": 326,
+        "instructions": 2943,
+        "max_frame_bytes": 28,
+        "sum_frame_bytes": 28,
+        "compile_wall_ms_median": 103.79,
+        "sha256": "45ec15cffb14135aebbc28a336aa8a441462bad864a18011996ebb89f7357035"
+      },
+      "O0": {
+        "image_bytes": 415,
+        "instructions": 4697,
+        "max_frame_bytes": 44,
+        "sum_frame_bytes": 44,
+        "compile_wall_ms_median": 50.388,
+        "sha256": "eed9109b27872180b5668c0f7188fc4bbb2ca020e078a190154a0e43b2dfd26a"
+      },
+      "O1": {
+        "image_bytes": 275,
+        "instructions": 2320,
+        "max_frame_bytes": 28,
+        "sum_frame_bytes": 28,
+        "compile_wall_ms_median": 90.91,
+        "sha256": "3401a92e65bf2b685c776efe54149f6a3bee1337cd3ff4ff40747bdb00bf28e9"
+      },
+      "previous_O0": {
+        "image_bytes": 415,
+        "instructions": 4697,
+        "max_frame_bytes": 44,
+        "sum_frame_bytes": 44,
+        "compile_wall_ms_median": 53.299,
+        "sha256": "eed9109b27872180b5668c0f7188fc4bbb2ca020e078a190154a0e43b2dfd26a"
+      }
+    },
+    {
+      "name": "Packed affine reverse order",
+      "source": "struct P{uint8 tag;int x;}P[8] a={{1,2},{2,3},{3,4},{4,5},{5,6},{6,7},{7,8},{8,9}};int main(){int n=0;for(int pass=0;pass<20;pass++)for(int i=0;i<7;i++)n+=a[i+1].x+a[i].x;return n;}",
+      "expected": 1540,
+      "previous": {
+        "image_bytes": 309,
+        "instructions": 3202,
+        "max_frame_bytes": 56,
+        "sum_frame_bytes": 56,
+        "compile_wall_ms_median": 109.078,
+        "sha256": "84ac2ee77c32622facb83f3f1ab9995105fc89122ef703c1e59269a386a28f04"
+      },
+      "O0": {
+        "image_bytes": 415,
+        "instructions": 4697,
+        "max_frame_bytes": 44,
+        "sum_frame_bytes": 44,
+        "compile_wall_ms_median": 48.472,
+        "sha256": "b4b1a24be0164a7120b16561e862a71ef118c3b8f552de05bfed44d6351c94bc"
+      },
+      "O1": {
+        "image_bytes": 236,
+        "instructions": 2715,
+        "max_frame_bytes": 52,
+        "sum_frame_bytes": 52,
+        "compile_wall_ms_median": 84.566,
+        "sha256": "fcb88ab77eab142abb7f2d42295a1c1abe5a340056000b9af22a67613769389e"
+      },
+      "previous_O0": {
+        "image_bytes": 415,
+        "instructions": 4697,
+        "max_frame_bytes": 44,
+        "sum_frame_bytes": 44,
+        "compile_wall_ms_median": 51.273,
+        "sha256": "b4b1a24be0164a7120b16561e862a71ef118c3b8f552de05bfed44d6351c94bc"
+      }
+    },
+    {
+      "name": "Post-inline induction stores",
+      "source": "uint32[64] a;int product(int i){return i*17;}int main(){for(int i=0;i<64;i++)a[i]=product(i);int n=0;for(int i=0;i<64;i++)n+=a[i];return n;}",
+      "expected": 34272,
+      "previous": {
+        "image_bytes": 497,
+        "instructions": 1434,
+        "max_frame_bytes": 48,
+        "sum_frame_bytes": 48,
+        "compile_wall_ms_median": 84.946,
+        "sha256": "b5545c740724b213b8fd0f10b5d9956f089ec4c7a4f73937963410a9ccdb8bca"
+      },
+      "O0": {
+        "image_bytes": 609,
+        "instructions": 2454,
+        "max_frame_bytes": 32,
+        "sum_frame_bytes": 32,
+        "compile_wall_ms_median": 54.693,
+        "sha256": "634c3c66b4e2384dbba0464428d79212a142ed2398c9eef2fde2c1d22d3b51c7"
+      },
+      "O1": {
+        "image_bytes": 432,
+        "instructions": 1105,
+        "max_frame_bytes": 44,
+        "sum_frame_bytes": 44,
+        "compile_wall_ms_median": 82.159,
+        "sha256": "0a003953acb396d71591961c323dbbe7e01adbf5a0c136ed053270c6400e1566"
+      },
+      "previous_O0": {
+        "image_bytes": 609,
+        "instructions": 2454,
+        "max_frame_bytes": 32,
+        "sum_frame_bytes": 32,
+        "compile_wall_ms_median": 54.113,
+        "sha256": "634c3c66b4e2384dbba0464428d79212a142ed2398c9eef2fde2c1d22d3b51c7"
+      }
+    }
+  ],
+  "project_programs": [
+    {
+      "source": "comp_progs/bios.tkyc",
+      "source_sha256": "06f126a206ccab071b5823cace8b80ea51654f78bddc4717aedba96f373cb10d",
+      "measurement": "size only; BIOS/IO-dependent applications are not executed in the headless harness",
+      "previous": {
+        "image_bytes": 25372,
+        "sha256": "4a6ce35f6f9f703053866d9cddbf5b3c70a3d86af50a18a453397ee276d48c88"
+      },
+      "O0": {
+        "image_bytes": 32273,
+        "sha256": "0889f61ef56ac89e5add9587b60f5fc1f931c3216204c6bef5ddf7a382720e45"
+      },
+      "O1": {
+        "image_bytes": 22775,
+        "sha256": "b6a626a0b73ddfdb7ab15090c1bfa745e77ff5c5ccd90efe280ead26c9107e01"
+      },
+      "previous_O0": {
+        "image_bytes": 32273,
+        "sha256": "0889f61ef56ac89e5add9587b60f5fc1f931c3216204c6bef5ddf7a382720e45"
+      }
+    },
+    {
+      "source": "comp_progs/cipher.tkyc",
+      "source_sha256": "d11f211900e0cd61ba32a2c00757963a2ab65e11492720dd650c91e12e1c2e81",
+      "measurement": "size only; BIOS/IO-dependent applications are not executed in the headless harness",
+      "previous": {
+        "image_bytes": 1974,
+        "sha256": "13c6ddcb9bb46d2ace3f233e06bf28d6c9c8c29209eb33260b747f06708374ea"
+      },
+      "O0": {
+        "image_bytes": 2738,
+        "sha256": "dfad51cea7cef7cf695b4e553905376838ce92bfb8424e434f121f840b3d39cf"
+      },
+      "O1": {
+        "image_bytes": 1673,
+        "sha256": "2f1743d2f17db7fe8e0257020b01aa4268dc6c894e3c4359170ed89591cf6dd5"
+      },
+      "previous_O0": {
+        "image_bytes": 2738,
+        "sha256": "dfad51cea7cef7cf695b4e553905376838ce92bfb8424e434f121f840b3d39cf"
+      }
+    },
+    {
+      "source": "comp_progs/sort.tkyc",
+      "source_sha256": "4c0dc9fa3d98125197b7eff569bf23552c585b46b0a1c66ce68b980f04334151",
+      "measurement": "size only; BIOS/IO-dependent applications are not executed in the headless harness",
+      "previous": {
+        "image_bytes": 819,
+        "sha256": "304623ce1aaca95e7057cd3c55b5c05d7ffd5ac9c9a5f2626393615104b78784"
+      },
+      "O0": {
+        "image_bytes": 1013,
+        "sha256": "5efc722af77c970854cc32e863ce3f0557b0ac764b562eff75860b401e641e85"
+      },
+      "O1": {
+        "image_bytes": 731,
+        "sha256": "47efbf89e0c1336c2909443b7cfdcfd2988441f67fd22e6d5aaec091db79cc66"
+      },
+      "previous_O0": {
+        "image_bytes": 1013,
+        "sha256": "5efc722af77c970854cc32e863ce3f0557b0ac764b562eff75860b401e641e85"
+      }
+    },
+    {
+      "source": "compiler/examples/complete_program.tkyc",
+      "source_sha256": "36c58f5e8d885fba5deaae0ea06350767cab20bff3aecee73db07cbe4baab21f",
+      "measurement": "size only; BIOS/IO-dependent applications are not executed in the headless harness",
+      "previous": {
+        "image_bytes": 1145,
+        "sha256": "b65ce095013010b3dfcfb9961e0161e16a2c1664cb35c3aacf31ae6bfb6efb43"
+      },
+      "O0": {
+        "image_bytes": 1635,
+        "sha256": "4e05c5fa18fb588a82a5c3393833d5c580f78bb67153ccfd887cdac7e98696ab"
+      },
+      "O1": {
+        "image_bytes": 1130,
+        "sha256": "42ed0135deed658d93a0fe14b78e6dbe087f01e012a6286edd0593e1027b7260"
+      },
+      "previous_O0": {
+        "image_bytes": 1635,
+        "sha256": "4e05c5fa18fb588a82a5c3393833d5c580f78bb67153ccfd887cdac7e98696ab"
+      }
+    }
+  ],
+  "totals": {
+    "previous": {
+      "image_bytes": 7828,
+      "instructions": 49197,
+      "sum_frame_bytes": 1056
+    },
+    "O0": {
+      "image_bytes": 11509,
+      "instructions": 96139,
+      "sum_frame_bytes": 1360
+    },
+    "O1": {
+      "image_bytes": 6854,
+      "instructions": 44548,
+      "sum_frame_bytes": 1056
+    }
+  }
+}

@@ -1,4 +1,6 @@
 #include<Backend/AssemblyPlan.hpp>
+#include<algorithm>
+#include<cctype>
 #include<stdexcept>
 
 namespace tky {
@@ -42,6 +44,50 @@ std::set<std::string> AssemblyText::frameReferences() const {
     for (const auto& fragment : fragments)
         if (fragment.kind == Fragment::Kind::Address || fragment.kind == Fragment::Kind::Distance) names.insert(fragment.text);
     return names;
+}
+size_t AssemblyText::encodedSizeEstimate() const {
+    std::string text;
+    for (const auto& f : fragments) text += f.kind == Fragment::Kind::Literal ? f.text : f.kind == Fragment::Kind::Address ? "bp + 4" : "4";
+    auto space = text.find(' ');
+    auto op = text.substr(0, space);
+    if (op.empty() || op[0] == ';') return 0;
+    if (op == "defb") return 1;
+    if (space == std::string::npos) return 1;
+    static const std::set<std::string> regs {"eax","ebx","ecx","edx","eex","efx","si","di","bp","sp",
+        "ax","bx","cx","dx","ex","fx","al","bl","cl","dl","el","fl","ah","bh","ch","dh","eh","fh"};
+    auto trim = [](std::string s) { auto first = s.find_first_not_of(' '); return first == std::string::npos ? std::string{} : s.substr(first, s.find_last_not_of(' ') - first + 1); };
+    auto operands = text.substr(space + 1); auto comma = operands.find(',');
+    std::vector<std::string> parts {trim(operands.substr(0, comma))};
+    if (comma != std::string::npos) parts.push_back(trim(operands.substr(comma + 1)));
+    size_t bytes = 2; bool regOperand = false;
+    for (const auto& part : parts) {
+        auto open = part.find('[');
+        if (open != std::string::npos) {
+            ++bytes; bool displacement = false, scale = false;
+            auto address = part.substr(open + 1, part.find(']') - open - 1);
+            for (size_t k = 0; k < address.size();) {
+                if (address[k] == '*') { scale = true; ++k; continue; }
+                if (!std::isalnum(static_cast<unsigned char>(address[k])) && address[k] != '_') { ++k; continue; }
+                auto start = k;
+                while (k < address.size() && (std::isalnum(static_cast<unsigned char>(address[k])) || address[k] == '_' || address[k] == '.')) ++k;
+                if (!regs.count(address.substr(start, k - start)) && !scale) displacement = true;
+                scale = false;
+            }
+            if (displacement) bytes += 4;
+        } else if (regs.count(part)) regOperand = true;
+        else {
+            // Symbols always occupy a word; numeric immediates use the
+            // destination width, as in the production assembler encoding.
+            bool number = !part.empty() && (std::isdigit(static_cast<unsigned char>(part[0])) || part[0] == '-');
+            auto dest = parts[0]; size_t width = 4;
+            if (parts.size() == 2 && number) {
+                if (dest.find("byte[") == 0 || (regs.count(dest) && dest.size() == 2 && (dest.back() == 'l' || dest.back() == 'h'))) width = 1;
+                else if (dest.find("word[") == 0 || (regs.count(dest) && dest.size() == 2 && dest != "si" && dest != "di" && dest != "bp" && dest != "sp")) width = 2;
+            }
+            bytes += width;
+        }
+    }
+    return bytes + (regOperand ? 1 : 0);
 }
 
 const std::array<std::string, 8> ScratchRegisters::order {"eax", "ebx", "ecx", "edx", "eex", "efx", "si", "di"};

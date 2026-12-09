@@ -1,0 +1,754 @@
+{
+  "method": "Saved compiler executables, production assembler/CPU/framebuffer, deterministic interrupt-1 BIOS, exact ordered 32-bit white store trace, randomized upper halves of AX/BX outputs, ABI register/SP/BP checks and interrupt stack canaries.",
+  "limitations": "Instruction counts are guest instructions, not measured host speedups. Full-size runs include the BIOS fixture and function setup/cleanup. Historical compiler snapshots are local executables, identified by SHA256.",
+  "executions": 43,
+  "scalar_executions": 22,
+  "iterations": [
+    {
+      "iteration": "O0 before review",
+      "compiler_sha256": "90ea40409c7e3e27a4f5e6a2ecf39b0e9d8ef4f5ef47b4e93340b760d009e541",
+      "runs": [
+        {
+          "pixels": 0,
+          "instructions": 93,
+          "cycles": 566,
+          "explicit_reads": 25,
+          "explicit_writes": 9,
+          "read_bytes": 96,
+          "write_bytes": 32,
+          "stores": 0,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        },
+        {
+          "pixels": 1,
+          "instructions": 110,
+          "cycles": 711,
+          "explicit_reads": 34,
+          "explicit_writes": 15,
+          "read_bytes": 132,
+          "write_bytes": 56,
+          "stores": 1,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        },
+        {
+          "pixels": 2,
+          "instructions": 127,
+          "cycles": 856,
+          "explicit_reads": 43,
+          "explicit_writes": 21,
+          "read_bytes": 168,
+          "write_bytes": 80,
+          "stores": 2,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        },
+        {
+          "pixels": 17,
+          "instructions": 382,
+          "cycles": 3031,
+          "explicit_reads": 178,
+          "explicit_writes": 111,
+          "read_bytes": 708,
+          "write_bytes": 440,
+          "stores": 17,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        },
+        {
+          "pixels": 1024,
+          "instructions": 17501,
+          "cycles": 149046,
+          "explicit_reads": 9241,
+          "explicit_writes": 6153,
+          "read_bytes": 36960,
+          "write_bytes": 24608,
+          "stores": 1024,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        }
+      ],
+      "image_bytes": 430,
+      "image_sha256": "580db595e0b06dbccc06859ac4de12b955f3e6a148d34317f50f3c8f93f06844",
+      "frames": [
+        {
+          "name": "@main.2",
+          "frame_bytes": 56,
+          "saved_bytes": 28,
+          "local_bytes": 28
+        },
+        {
+          "name": "@fill_screen.3",
+          "frame_bytes": 24,
+          "saved_bytes": 4,
+          "local_bytes": 20
+        }
+      ],
+      "assembly": "iteration-0.asm"
+    },
+    {
+      "iteration": "Original O1",
+      "compiler_sha256": "e7f3a08c2c10fe4d755400a14e12d3f0d1411d5702a09b2810fcd679bdab1608",
+      "runs": [
+        {
+          "pixels": 0,
+          "instructions": 93,
+          "cycles": 553,
+          "explicit_reads": 24,
+          "explicit_writes": 7,
+          "read_bytes": 92,
+          "write_bytes": 24,
+          "stores": 0,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        },
+        {
+          "pixels": 1,
+          "instructions": 108,
+          "cycles": 668,
+          "explicit_reads": 29,
+          "explicit_writes": 11,
+          "read_bytes": 112,
+          "write_bytes": 40,
+          "stores": 1,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        },
+        {
+          "pixels": 2,
+          "instructions": 123,
+          "cycles": 783,
+          "explicit_reads": 34,
+          "explicit_writes": 15,
+          "read_bytes": 132,
+          "write_bytes": 56,
+          "stores": 2,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        },
+        {
+          "pixels": 17,
+          "instructions": 348,
+          "cycles": 2508,
+          "explicit_reads": 109,
+          "explicit_writes": 75,
+          "read_bytes": 432,
+          "write_bytes": 296,
+          "stores": 17,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        },
+        {
+          "pixels": 1024,
+          "instructions": 15453,
+          "cycles": 118313,
+          "explicit_reads": 5144,
+          "explicit_writes": 4103,
+          "read_bytes": 20572,
+          "write_bytes": 16408,
+          "stores": 1024,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        }
+      ],
+      "image_bytes": 417,
+      "image_sha256": "633a653e0efd12e007bfcc5d2c76d6a3df6cf796be11bd33e815f04b75dea520",
+      "frames": [
+        {
+          "name": "@main.2",
+          "frame_bytes": 56,
+          "saved_bytes": 28,
+          "local_bytes": 28
+        },
+        {
+          "name": "@fill_screen.3",
+          "frame_bytes": 20,
+          "saved_bytes": 8,
+          "local_bytes": 12
+        }
+      ],
+      "assembly": "iteration-1.asm"
+    },
+    {
+      "iteration": "Bulk-save O1",
+      "compiler_sha256": "6a55d7680a0f6b3188597bcce64dc3d7367a3def290f0ad748e9da2eab37fe13",
+      "runs": [
+        {
+          "pixels": 0,
+          "instructions": 92,
+          "cycles": 541,
+          "explicit_reads": 26,
+          "explicit_writes": 7,
+          "read_bytes": 100,
+          "write_bytes": 24,
+          "stores": 0,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        },
+        {
+          "pixels": 1,
+          "instructions": 103,
+          "cycles": 603,
+          "explicit_reads": 28,
+          "explicit_writes": 8,
+          "read_bytes": 108,
+          "write_bytes": 28,
+          "stores": 1,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        },
+        {
+          "pixels": 2,
+          "instructions": 114,
+          "cycles": 665,
+          "explicit_reads": 30,
+          "explicit_writes": 9,
+          "read_bytes": 116,
+          "write_bytes": 32,
+          "stores": 2,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        },
+        {
+          "pixels": 17,
+          "instructions": 279,
+          "cycles": 1595,
+          "explicit_reads": 60,
+          "explicit_writes": 24,
+          "read_bytes": 236,
+          "write_bytes": 92,
+          "stores": 17,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        },
+        {
+          "pixels": 1024,
+          "instructions": 11356,
+          "cycles": 64029,
+          "explicit_reads": 2074,
+          "explicit_writes": 1031,
+          "read_bytes": 8292,
+          "write_bytes": 4120,
+          "stores": 1024,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        }
+      ],
+      "image_bytes": 374,
+      "image_sha256": "c0563adc0ebf07c309823234cffac8be117d1ae9fa60386f3a66a984e4ee884f",
+      "frames": [
+        {
+          "name": "@main.2",
+          "frame_bytes": 56,
+          "saved_bytes": 28,
+          "local_bytes": 28
+        },
+        {
+          "name": "@fill_screen.3",
+          "frame_bytes": 16,
+          "saved_bytes": 16,
+          "local_bytes": 0
+        }
+      ],
+      "assembly": "iteration-2.asm"
+    },
+    {
+      "iteration": "Phase 3 O1",
+      "compiler_sha256": "a24e6ec53e900f8a74459e9c28289e6efa2bad1262a13cf26b78115d0ae36fa9",
+      "runs": [
+        {
+          "pixels": 0,
+          "instructions": 96,
+          "cycles": 569,
+          "explicit_reads": 26,
+          "explicit_writes": 7,
+          "read_bytes": 100,
+          "write_bytes": 24,
+          "stores": 0,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        },
+        {
+          "pixels": 1,
+          "instructions": 111,
+          "cycles": 648,
+          "explicit_reads": 28,
+          "explicit_writes": 8,
+          "read_bytes": 108,
+          "write_bytes": 28,
+          "stores": 1,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        },
+        {
+          "pixels": 2,
+          "instructions": 126,
+          "cycles": 727,
+          "explicit_reads": 30,
+          "explicit_writes": 9,
+          "read_bytes": 116,
+          "write_bytes": 32,
+          "stores": 2,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        },
+        {
+          "pixels": 17,
+          "instructions": 351,
+          "cycles": 1912,
+          "explicit_reads": 60,
+          "explicit_writes": 24,
+          "read_bytes": 236,
+          "write_bytes": 92,
+          "stores": 17,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        },
+        {
+          "pixels": 1024,
+          "instructions": 15456,
+          "cycles": 81465,
+          "explicit_reads": 2074,
+          "explicit_writes": 1031,
+          "read_bytes": 8292,
+          "write_bytes": 4120,
+          "stores": 1024,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        }
+      ],
+      "image_bytes": 402,
+      "image_sha256": "302af6fcc81cad47836433bb7e15016ea7ea67b57a0e3e37febbdab634c6a304",
+      "frames": [
+        {
+          "name": "@main.2",
+          "frame_bytes": 56,
+          "saved_bytes": 28,
+          "local_bytes": 28
+        },
+        {
+          "name": "@fill_screen.3",
+          "frame_bytes": 16,
+          "saved_bytes": 16,
+          "local_bytes": 0
+        }
+      ],
+      "assembly": "iteration-3.asm"
+    },
+    {
+      "iteration": "Phase 4 O1",
+      "compiler_sha256": "5779bfec5b301fcd091684d0c673aa9f08ade6e9cf56370f6f15dec17f64f3ac",
+      "runs": [
+        {
+          "pixels": 0,
+          "instructions": 92,
+          "cycles": 541,
+          "explicit_reads": 26,
+          "explicit_writes": 7,
+          "read_bytes": 100,
+          "write_bytes": 24,
+          "stores": 0,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        },
+        {
+          "pixels": 1,
+          "instructions": 103,
+          "cycles": 603,
+          "explicit_reads": 28,
+          "explicit_writes": 8,
+          "read_bytes": 108,
+          "write_bytes": 28,
+          "stores": 1,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        },
+        {
+          "pixels": 2,
+          "instructions": 114,
+          "cycles": 665,
+          "explicit_reads": 30,
+          "explicit_writes": 9,
+          "read_bytes": 116,
+          "write_bytes": 32,
+          "stores": 2,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        },
+        {
+          "pixels": 17,
+          "instructions": 279,
+          "cycles": 1595,
+          "explicit_reads": 60,
+          "explicit_writes": 24,
+          "read_bytes": 236,
+          "write_bytes": 92,
+          "stores": 17,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        },
+        {
+          "pixels": 1024,
+          "instructions": 11356,
+          "cycles": 64029,
+          "explicit_reads": 2074,
+          "explicit_writes": 1031,
+          "read_bytes": 8292,
+          "write_bytes": 4120,
+          "stores": 1024,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        }
+      ],
+      "image_bytes": 374,
+      "image_sha256": "c0563adc0ebf07c309823234cffac8be117d1ae9fa60386f3a66a984e4ee884f",
+      "frames": [
+        {
+          "name": "@main.2",
+          "frame_bytes": 56,
+          "saved_bytes": 28,
+          "local_bytes": 28
+        },
+        {
+          "name": "@fill_screen.3",
+          "frame_bytes": 16,
+          "saved_bytes": 16,
+          "local_bytes": 0
+        }
+      ],
+      "assembly": "iteration-4.asm"
+    },
+    {
+      "iteration": "O1 before review",
+      "compiler_sha256": "90ea40409c7e3e27a4f5e6a2ecf39b0e9d8ef4f5ef47b4e93340b760d009e541",
+      "runs": [
+        {
+          "pixels": 0,
+          "instructions": 75,
+          "cycles": 448,
+          "explicit_reads": 11,
+          "explicit_writes": 17,
+          "read_bytes": 40,
+          "write_bytes": 64,
+          "stores": 0,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        },
+        {
+          "pixels": 1,
+          "instructions": 86,
+          "cycles": 510,
+          "explicit_reads": 13,
+          "explicit_writes": 18,
+          "read_bytes": 48,
+          "write_bytes": 68,
+          "stores": 1,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        },
+        {
+          "pixels": 2,
+          "instructions": 97,
+          "cycles": 572,
+          "explicit_reads": 15,
+          "explicit_writes": 19,
+          "read_bytes": 56,
+          "write_bytes": 72,
+          "stores": 2,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        },
+        {
+          "pixels": 17,
+          "instructions": 262,
+          "cycles": 1502,
+          "explicit_reads": 45,
+          "explicit_writes": 34,
+          "read_bytes": 176,
+          "write_bytes": 132,
+          "stores": 17,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        },
+        {
+          "pixels": 1024,
+          "instructions": 11339,
+          "cycles": 63936,
+          "explicit_reads": 2059,
+          "explicit_writes": 1041,
+          "read_bytes": 8232,
+          "write_bytes": 4160,
+          "stores": 1024,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        },
+        {
+          "pixels": 307200,
+          "instructions": 3379275,
+          "cycles": 19046848,
+          "explicit_reads": 614411,
+          "explicit_writes": 307217,
+          "read_bytes": 2457640,
+          "write_bytes": 1228864,
+          "stores": 307200,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        }
+      ],
+      "image_bytes": 321,
+      "image_sha256": "b4802c282d2cfb6a7dc2240bfb738d2889f3c41449e0614889f2989e1c0eba33",
+      "frames": [
+        {
+          "name": "@main.2",
+          "frame_bytes": 76,
+          "saved_bytes": 48,
+          "local_bytes": 28
+        },
+        {
+          "name": "@fill_screen.3",
+          "frame_bytes": 48,
+          "saved_bytes": 48,
+          "local_bytes": 0
+        }
+      ],
+      "assembly": "iteration-5.asm"
+    },
+    {
+      "iteration": "O0 after review",
+      "compiler_sha256": "37d0d4f235693cb17e276886e1e9396c9e5302fe64b087aafa1ff9373d1af9a9",
+      "runs": [
+        {
+          "pixels": 0,
+          "instructions": 93,
+          "cycles": 566,
+          "explicit_reads": 25,
+          "explicit_writes": 9,
+          "read_bytes": 96,
+          "write_bytes": 32,
+          "stores": 0,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        },
+        {
+          "pixels": 1,
+          "instructions": 110,
+          "cycles": 711,
+          "explicit_reads": 34,
+          "explicit_writes": 15,
+          "read_bytes": 132,
+          "write_bytes": 56,
+          "stores": 1,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        },
+        {
+          "pixels": 2,
+          "instructions": 127,
+          "cycles": 856,
+          "explicit_reads": 43,
+          "explicit_writes": 21,
+          "read_bytes": 168,
+          "write_bytes": 80,
+          "stores": 2,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        },
+        {
+          "pixels": 17,
+          "instructions": 382,
+          "cycles": 3031,
+          "explicit_reads": 178,
+          "explicit_writes": 111,
+          "read_bytes": 708,
+          "write_bytes": 440,
+          "stores": 17,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        },
+        {
+          "pixels": 1024,
+          "instructions": 17501,
+          "cycles": 149046,
+          "explicit_reads": 9241,
+          "explicit_writes": 6153,
+          "read_bytes": 36960,
+          "write_bytes": 24608,
+          "stores": 1024,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        },
+        {
+          "pixels": 307200,
+          "instructions": 5222493,
+          "cycles": 44544566,
+          "explicit_reads": 2764825,
+          "explicit_writes": 1843209,
+          "read_bytes": 11059296,
+          "write_bytes": 7372832,
+          "stores": 307200,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        }
+      ],
+      "image_bytes": 430,
+      "image_sha256": "580db595e0b06dbccc06859ac4de12b955f3e6a148d34317f50f3c8f93f06844",
+      "frames": [
+        {
+          "name": "@main.2",
+          "frame_bytes": 56,
+          "saved_bytes": 28,
+          "local_bytes": 28
+        },
+        {
+          "name": "@fill_screen.3",
+          "frame_bytes": 24,
+          "saved_bytes": 4,
+          "local_bytes": 20
+        }
+      ],
+      "assembly": "iteration-6.asm"
+    },
+    {
+      "iteration": "O1 after review",
+      "compiler_sha256": "37d0d4f235693cb17e276886e1e9396c9e5302fe64b087aafa1ff9373d1af9a9",
+      "runs": [
+        {
+          "pixels": 0,
+          "instructions": 60,
+          "cycles": 295,
+          "explicit_reads": 5,
+          "explicit_writes": 7,
+          "read_bytes": 20,
+          "write_bytes": 28,
+          "stores": 0,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        },
+        {
+          "pixels": 1,
+          "instructions": 66,
+          "cycles": 339,
+          "explicit_reads": 7,
+          "explicit_writes": 8,
+          "read_bytes": 28,
+          "write_bytes": 32,
+          "stores": 1,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        },
+        {
+          "pixels": 2,
+          "instructions": 71,
+          "cycles": 375,
+          "explicit_reads": 9,
+          "explicit_writes": 9,
+          "read_bytes": 36,
+          "write_bytes": 36,
+          "stores": 2,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        },
+        {
+          "pixels": 17,
+          "instructions": 146,
+          "cycles": 915,
+          "explicit_reads": 39,
+          "explicit_writes": 24,
+          "read_bytes": 156,
+          "write_bytes": 96,
+          "stores": 17,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        },
+        {
+          "pixels": 1024,
+          "instructions": 5181,
+          "cycles": 37167,
+          "explicit_reads": 2053,
+          "explicit_writes": 1031,
+          "read_bytes": 8212,
+          "write_bytes": 4124,
+          "stores": 1024,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        },
+        {
+          "pixels": 307200,
+          "instructions": 1536061,
+          "cycles": 11059503,
+          "explicit_reads": 614405,
+          "explicit_writes": 307207,
+          "read_bytes": 2457620,
+          "write_bytes": 1228828,
+          "stores": 307200,
+          "cs": 0,
+          "ds": 456,
+          "ss": 789
+        }
+      ],
+      "image_bytes": 185,
+      "image_sha256": "9b51bd59112196aca911abcc826fce52e8d401c437c1e52dd0a81fd5ec0fc5bb",
+      "frames": [
+        {
+          "name": "@main.2",
+          "frame_bytes": 48,
+          "saved_bytes": 48,
+          "local_bytes": 0
+        },
+        {
+          "name": "@fill_screen.3",
+          "frame_bytes": 8,
+          "saved_bytes": 8,
+          "local_bytes": 0
+        }
+      ],
+      "assembly": "iteration-7.asm"
+    }
+  ],
+  "source_sha256": "cc6dafb63bdfb85906ec7e46e904954a8866da9ede518272e7419c5ccb130eb1",
+  "runner_sha256": "17f8a4120af618bd3d59528ca9a114dabc5590ce96c6c7458913e92199ef9c3a",
+  "traffic": "Explicit decoded memory-operand reads/writes and bytes, excluding instruction fetch and implicit stack transfers. Cycles are the production CPU_get_cycles counter, with wall-clock pacing disabled."
+}

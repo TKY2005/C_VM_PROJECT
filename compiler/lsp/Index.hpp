@@ -101,6 +101,18 @@ struct Snapshot {
     }
     void indexExpression(Expression& expression) {
         if (!indexedExpressions.insert(&expression).second) return;
+        if (expression.kind == Expression::Kind::BitExtract) {
+            auto token = expression.token;
+            if (expression.endToken.sourceFile == token.sourceFile && expression.endToken.sourceOffset >= token.sourceOffset)
+                token.sourceLength = expression.endToken.sourceOffset + expression.endToken.sourceLength - token.sourceOffset;
+            std::string detail = "n[low : high]\nn[:] selects all bits of the primitive.\nExtract inclusive bits; bounds must satisfy 0 <= low <= high < source width.\nAssignment replaces only selected bits and truncates the value to the range width.\nWritable primitive objects support =, compound assignments, ++ and --; ranges have no address.";
+            if (compilation->succeeded()) detail = displayType(expression.type) + " " + detail;
+            occurrences[canonicalPath(token.sourceFile)].push_back({token, {}, std::move(detail), 1});
+        }
+        if (expression.kind == Expression::Kind::BitConcat) {
+            std::string detail = "uint32 left @ right\nConcatenate high-to-low; retain the low 32 bits.\nVariables require bit ranges; integer constants use their minimum width (zero uses one bit).\nOperands evaluate once, left to right. Binds tighter than shifts, looser than addition.";
+            occurrences[canonicalPath(expression.token.sourceFile)].push_back({expression.token, {}, std::move(detail), 1});
+        }
         if (expression.kind == Expression::Kind::Sizeof && expression.sizeofBytes && compilation->succeeded())
             sizeofResults[{expression.token.sourceFile, expression.token.sourceOffset}] = *expression.sizeofBytes;
         indexType(expression.type); indexType(expression.sizeofType);

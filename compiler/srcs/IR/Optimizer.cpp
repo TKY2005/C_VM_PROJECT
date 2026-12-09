@@ -204,6 +204,41 @@ bool cleanCFG(IRFunction& f) {
         kept.push_back(std::move(b));
     }
     f.blocks = std::move(kept);
+    // Thread empty branch blocks, translating phi predecessor names. If an
+    // entering predecessor already reaches the destination with a different
+    // value, the two edges must stay distinct.
+    cfg = IRControlFlow(f);
+    for (size_t k = 1; k < f.blocks.size(); ++k) {
+        const auto& bridge = f.blocks[k];
+        if (bridge.instructions.size() != 1 || bridge.instructions[0].opcode != "br") continue;
+        auto target = cfg.indices.at(bridge.instructions[0].operands[0]);
+        if (target == k) continue;
+        bool safe = true;
+        for (const auto& phi : f.blocks[target].instructions) if (phi.opcode == "phi") {
+            std::map<std::string, std::string> inputs;
+            for (const auto& input : phi.operands) { auto [v, p] = irPhiInput(input); inputs[p] = v; }
+            if (!inputs.count(bridge.label)) { safe = false; break; }
+            for (auto p : cfg.predecessors[k]) {
+                auto existing = inputs.find(f.blocks[p].label);
+                if (existing != inputs.end() && existing->second != inputs.at(bridge.label)) safe = false;
+            }
+        }
+        if (!safe) continue;
+        auto old = bridge.label, destination = f.blocks[target].label;
+        for (auto p : cfg.predecessors[k]) {
+            auto& term = f.blocks[p].instructions.back();
+            if (term.opcode == "br") term.operands[0] = destination;
+            else if (term.opcode == "br_if") { for (size_t n = 1; n < 3; ++n) if (term.operands[n] == old) term.operands[n] = destination; }
+            else if (term.opcode == "switch") { for (size_t n = 1; n < term.operands.size(); n += 2) if (term.operands[n] == old) term.operands[n] = destination; }
+        }
+        for (auto& phi : f.blocks[target].instructions) if (phi.opcode == "phi") {
+            std::string value; Names present;
+            for (const auto& input : phi.operands) { auto [v, p] = irPhiInput(input); if (p == old) value = v; else present.insert(p); }
+            phi.operands.erase(std::remove_if(phi.operands.begin(), phi.operands.end(), [&](const std::string& input) { return irPhiInput(input).second == old; }), phi.operands.end());
+            for (auto p : cfg.predecessors[k]) if (!present.count(f.blocks[p].label)) phi.operands.push_back("[" + value + ", " + f.blocks[p].label + "]");
+        }
+        f.blocks.erase(f.blocks.begin() + k); return true;
+    }
     // Merge only when there are no phi nodes to translate at the joined entry.
     cfg = IRControlFlow(f);
     for (size_t k = 0; k < f.blocks.size(); ++k) {
@@ -222,13 +257,19 @@ bool cleanCFG(IRFunction& f) {
     }
     return changed;
 }
-Names privateSlots(const IRFunction& f) {
+Names privateSlots(const IRFunction& f, bool floats = false) {
     Names slots;
-    // Assembly can name objects in structured fragments, not just operands.
-    for (const auto& b : f.blocks) for (const auto& i : b.instructions) if (i.opcode == "asm" || i.opcode == "asm_exit") return {};
+    // Raw frame arithmetic can inspect unnamed slots. Named assembly operands
+    // pin only their own storage; other nonescaping locals can still be SSA.
+    for (const auto& b : f.blocks) for (const auto& i : b.instructions) for (const auto& line : i.assembly)
+        if (line.frameAccess) return {};
     for (const auto& b : f.blocks) for (const auto& i : b.instructions)
-        if (i.opcode == "alloca" && wordType(i.type)) slots.insert(i.result);
+        if (i.opcode == "alloca" && (wordType(i.type) || (floats && i.type.kind == Type::Kind::Value && i.type.name == "float32"))) slots.insert(i.result);
     for (const auto& b : f.blocks) for (const auto& i : b.instructions) {
+        for (const auto& line : i.assembly) {
+            slots.erase(line.addressObject);
+            for (const auto& part : line.parts) slots.erase(part.symbol);
+        }
         auto values = irValueUses(i);
         for (const auto& v : values) if (slots.count(v)) {
             bool direct = (i.opcode == "load" && i.operands.size() == 1 && i.operands[0] == v) ||
@@ -237,6 +278,65 @@ Names privateSlots(const IRFunction& f) {
         }
     }
     return slots;
+}
+// Extract a straight-line suffix of register-to-local MOV outputs. The opaque
+// prefix remains a full barrier. Captures execute together immediately after it;
+// their source families A/B/C cannot overlap the backend's capture temporaries.
+// All other output shapes, address escapes and assembly control flow stay opaque.
+void extractAssemblyOutputs(IRFunction& f, size_t& next) {
+    if (f.mode != FunctionMode::Normal) return;
+    std::map<std::string, Type> locals;
+    std::map<std::string, uint32_t> sizes;
+    for (const auto& b : f.blocks) for (const auto& i : b.instructions)
+        if (i.opcode == "alloca" && wordType(i.type)) { locals[i.result] = i.type; sizes[i.result] = *number(i.operands[0]); }
+    Names escapes;
+    bool rawFrame = false;
+    std::map<std::string, std::vector<std::pair<const IRInstruction*, size_t>>> references;
+    for (const auto& b : f.blocks) for (const auto& i : b.instructions) {
+        for (const auto& v : irValueUses(i)) if (locals.count(v) &&
+            !((i.opcode == "load" && i.operands[0] == v) ||
+              (i.opcode == "store" && i.operands[1] == v && i.operands[0] != v))) escapes.insert(v);
+        for (size_t n = 0; n < i.assembly.size(); ++n) {
+            const auto& line = i.assembly[n]; rawFrame = rawFrame || line.frameAccess;
+            escapes.insert(line.addressObject);
+            for (const auto& part : line.parts) if (!part.symbol.empty()) references[part.symbol].push_back({&i, n});
+        }
+    }
+    for (auto& b : f.blocks) {
+        std::vector<IRInstruction> result;
+        for (auto& i : b.instructions) {
+            size_t start = i.assembly.size();
+            if (i.opcode == "asm") while (start && !i.assembly[start - 1].outputObject.empty()) --start;
+            bool safe = !rawFrame && start < i.assembly.size() && i.assembly.size() - start <= 3;
+            for (const auto& line : i.assembly)
+                if (line.label || line.frameAccess || !line.addressObject.empty() ||
+                    (!line.opcode.empty() && (line.opcode[0] == 'j' || line.opcode == "loop"))) safe = false;
+            for (size_t k = start; safe && k < i.assembly.size(); ++k) {
+                const auto& output = i.assembly[k];
+                static const Names sources {"al","ah","ax","eax","bl","bh","bx","ebx","cl","ch","cx","ecx","si","di"};
+                bool source = sources.count(output.outputRegister);
+                if (!source || !locals.count(output.outputObject) || output.outputStorageBytes != sizes.at(output.outputObject)) { safe = false; break; }
+                // Captures define typed scalar values, not raw float/bool bits.
+                const auto& type = locals.at(output.outputObject);
+                if (type.name == "bool") { safe = false; break; }
+                if (escapes.count(output.outputObject)) safe = false;
+                for (const auto& reference : references[output.outputObject])
+                    if (reference.first != &i || reference.second < start) safe = false;
+            }
+            if (!safe) { result.push_back(std::move(i)); continue; }
+            std::vector<IRInstruction> captures, stores;
+            for (size_t k = start; k < i.assembly.size(); ++k) {
+                const auto& output = i.assembly[k]; auto name = "%opt" + std::to_string(next++);
+                const auto& type = locals.at(output.outputObject);
+                captures.push_back({name, "asm_read", type, {output.outputRegister, std::to_string(output.outputBytes)}, output.location});
+                stores.push_back({{}, "store", type, {name, output.outputObject}, output.location});
+            }
+            i.assembly.resize(start); result.push_back(std::move(i));
+            result.insert(result.end(), captures.begin(), captures.end());
+            result.insert(result.end(), stores.begin(), stores.end());
+        }
+        b.instructions = std::move(result);
+    }
 }
 void splitAggregates(IRFunction& f, CompilerContext& c, size_t& next) {
     for (const auto& b : f.blocks) for (const auto& i : b.instructions)
@@ -404,11 +504,16 @@ bool eliminateDead(IRFunction& f) {
     std::map<std::string, const IRInstruction*> definitions;
     std::vector<const IRInstruction*> work; std::set<const IRInstruction*> live;
     Names parameters(f.parameterLocals.begin(), f.parameterLocals.end());
-    bool assembly = false;
-    for (const auto& b : f.blocks) for (const auto& i : b.instructions) if (i.opcode == "asm" || i.opcode == "asm_exit") assembly = true;
+    bool rawFrame = false;
+    Names assemblyObjects;
+    for (const auto& b : f.blocks) for (const auto& i : b.instructions) for (const auto& line : i.assembly) {
+        rawFrame = rawFrame || line.frameAccess;
+        assemblyObjects.insert(line.addressObject);
+        for (const auto& part : line.parts) if (!part.symbol.empty()) assemblyObjects.insert(part.symbol);
+    }
     for (const auto& b : f.blocks) for (const auto& i : b.instructions) {
         if (!i.result.empty()) definitions[i.result] = &i;
-        if ((!irPure(i) && i.opcode != "alloca") || (i.opcode == "alloca" && (assembly || parameters.count(i.result)))) work.push_back(&i);
+        if ((!irPure(i) && i.opcode != "alloca") || (i.opcode == "alloca" && (rawFrame || assemblyObjects.count(i.result) || parameters.count(i.result)))) work.push_back(&i);
     }
     while (!work.empty()) {
         auto* i = work.back(); work.pop_back(); if (!live.insert(i).second) continue;
@@ -420,6 +525,99 @@ bool eliminateDead(IRFunction& f) {
         std::vector<IRInstruction> kept;
         for (auto& i : b.instructions) if (live.count(&i)) kept.push_back(std::move(i)); else changed = true;
         b.instructions = std::move(kept);
+    }
+    return changed;
+}
+bool deadStores(IRFunction& f) {
+    auto slots = privateSlots(f, true);
+    for (const auto& p : f.parameterLocals) slots.erase(p);
+    if (slots.empty()) return false;
+    Names readSlots;
+    for (const auto& b : f.blocks) for (const auto& i : b.instructions)
+        if (i.opcode == "load" && slots.count(i.operands[0])) readSlots.insert(i.operands[0]);
+    IRControlFlow cfg(f);
+    // Backward may-read analysis. An observable effect is a barrier even when
+    // its result is unused: retain preceding stores on potentially faulting paths.
+    std::vector<Names> incoming(f.blocks.size()), outgoing(f.blocks.size());
+    auto transfer = [&](const IRBlock& block, Names live) {
+        for (auto it = block.instructions.rbegin(); it != block.instructions.rend(); ++it) {
+            if (it->opcode == "store" && slots.count(it->operands[1])) live.erase(it->operands[1]);
+            else if (it->opcode == "load" && slots.count(it->operands[0])) live.insert(it->operands[0]);
+            else if (!irPure(*it) && !terminator(it->opcode) && it->opcode != "alloca") live.insert(readSlots.begin(), readSlots.end());
+        }
+        return live;
+    };
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (size_t b = f.blocks.size(); b-- > 0;) {
+            Names out;
+            for (auto s : cfg.successors[b]) out.insert(incoming[s].begin(), incoming[s].end());
+            auto in = transfer(f.blocks[b], out);
+            if (in != incoming[b] || out != outgoing[b]) { incoming[b] = std::move(in); outgoing[b] = std::move(out); changed = true; }
+        }
+    }
+    bool removed = false;
+    for (size_t b = 0; b < f.blocks.size(); ++b) {
+        auto live = outgoing[b]; std::set<size_t> dead;
+        auto& instructions = f.blocks[b].instructions;
+        for (size_t k = instructions.size(); k-- > 0;) {
+            const auto& i = instructions[k];
+            if (i.opcode == "store" && slots.count(i.operands[1])) {
+                if (!live.count(i.operands[1])) dead.insert(k);
+                live.erase(i.operands[1]);
+            } else if (i.opcode == "load" && slots.count(i.operands[0])) live.insert(i.operands[0]);
+            else if (!irPure(i) && !terminator(i.opcode) && i.opcode != "alloca") live.insert(readSlots.begin(), readSlots.end());
+        }
+        if (dead.empty()) continue;
+        std::vector<IRInstruction> kept;
+        for (size_t k = 0; k < instructions.size(); ++k) if (!dead.count(k)) kept.push_back(std::move(instructions[k]));
+        instructions = std::move(kept); removed = true;
+    }
+    return removed;
+}
+bool combineInstructions(IRFunction& f) {
+    std::map<std::string, IRInstruction> definitions;
+    for (const auto& b : f.blocks) for (const auto& i : b.instructions) if (!i.result.empty()) definitions[i.result] = i;
+    bool changed = false;
+    for (auto& b : f.blocks) for (auto& i : b.instructions) {
+        if (i.operands.size() != 2 || !number(i.operands[1])) continue;
+        auto d = definitions.find(i.operands[0]); if (d == definitions.end()) continue;
+        const auto& inner = d->second;
+        if (inner.operands.size() != 2 || !number(inner.operands[1])) continue;
+        auto a = *number(inner.operands[1]), z = *number(i.operands[1]);
+        if (i.opcode == "field_addr" && inner.opcode == "field_addr") {
+            i.operands = {inner.operands[0], std::to_string(a + z)}; changed = true;
+        } else if ((i.type.name == "int32" || i.type.name == "uint32") && i.type.kind == Type::Kind::Value && inner.type == i.type) {
+            auto add = [](const std::string& op) { return op == "add" || op == "binary.+"; };
+            auto sub = [](const std::string& op) { return op == "sub" || op == "binary.-"; };
+            if ((add(i.opcode) || sub(i.opcode)) && (add(inner.opcode) || sub(inner.opcode))) {
+                auto offset = (sub(inner.opcode) ? 0u - a : a) + (sub(i.opcode) ? 0u - z : z);
+                i.opcode = "binary.+"; i.operands = {inner.operands[0], std::to_string(offset)}; changed = true;
+            } else if (i.opcode == inner.opcode && (i.opcode == "binary.&" || i.opcode == "binary.|" || i.opcode == "binary.^")) {
+                i.operands = {inner.operands[0], std::to_string(i.opcode == "binary.&" ? a & z : i.opcode == "binary.|" ? a | z : a ^ z)}; changed = true;
+            }
+        }
+    }
+    return changed;
+}
+bool simplifyRanges(IRFunction& f) {
+    IRIntegerRanges ranges(f); bool changed = false;
+    for (auto& b : f.blocks) for (auto& i : b.instructions) {
+        if (i.opcode.find("compare.") != 0 || !typedInteger(i.opcode) || i.operands.size() != 2) continue;
+        auto a = ranges.get(i.operands[0]), z = ranges.get(i.operands[1]);
+        bool sign = typed(i.opcode) == "int32";
+        if (sign && ((a.first <= INT32_MAX && a.second > INT32_MAX) || (z.first <= INT32_MAX && z.second > INT32_MAX))) continue;
+        int64_t lo = sign ? signedWord(a.first) : int64_t(a.first), hi = sign ? signedWord(a.second) : int64_t(a.second);
+        int64_t zl = sign ? signedWord(z.first) : int64_t(z.first), zh = sign ? signedWord(z.second) : int64_t(z.second);
+        auto op = i.opcode.substr(8, i.opcode.rfind('<') - 8); std::optional<bool> result;
+        if (op == "<" && (hi < zl || lo >= zh)) result = hi < zl;
+        if (op == "<=" && (hi <= zl || lo > zh)) result = hi <= zl;
+        if (op == ">" && (lo > zh || hi <= zl)) result = lo > zh;
+        if (op == ">=" && (lo >= zh || hi < zl)) result = lo >= zh;
+        if ((op == "==" || op == "!=") && (hi < zl || zh < lo || (lo == hi && zl == zh)))
+            result = op == "==" ? lo == zl : lo != zl;
+        if (result) { i.opcode = "cast<uint32>"; i.operands = {*result ? "1" : "0"}; changed = true; }
     }
     return changed;
 }
@@ -472,17 +670,17 @@ bool dominateCSE(IRFunction& f) {
     return !removed.empty();
 }
 void inlineSmall(IRModule& module, size_t& next) {
-    struct Candidate { std::vector<IRInstruction> body; std::string result; std::vector<std::string> args; };
+    struct Candidate { std::vector<IRInstruction> body; std::string result; std::vector<std::string> args; size_t bytes = 0; };
     std::map<std::string, Candidate> candidates;
     for (const auto& f : module.functions) {
-        if (f.mode != FunctionMode::Normal || f.blocks.size() != 1 || !wordType(f.returnType)) continue;
+        if (f.mode != FunctionMode::Normal || f.blocks.size() != 1 || (!wordType(f.returnType) && f.returnType.name != "void")) continue;
         if (std::any_of(f.parameters.begin(), f.parameters.end(), [](const auto& p) { return !wordType(p.second); })) continue;
         Candidate candidate; Replacements replacements;
         std::map<std::string, std::string> bindings;
         for (size_t k = 0; k < f.parameterLocals.size(); ++k)
             if (!f.parameterLocals[k].empty()) bindings[f.parameterLocals[k]] = f.parameters[k].first;
         for (const auto& p : f.parameters) candidate.args.push_back(p.first);
-        bool valid = true;
+        bool valid = true, returned = false; size_t cost = 0;
         for (auto i : f.blocks.front().instructions) {
             rewrite(i, replacements);
             if (i.opcode == "alloca" && bindings.count(i.result)) continue;
@@ -492,34 +690,160 @@ void inlineSmall(IRModule& module, size_t& next) {
             // values is safe only when no other instruction observes that address.
             for (const auto& value : irValueUses(i)) if (bindings.count(value)) valid = false;
             if (!valid) break;
-            if (i.opcode == "ret" && i.operands.size() == 1) { candidate.result = i.operands[0]; continue; }
-            if (!irPure(i) || i.opcode == "phi") { valid = false; break; }
+            if (i.opcode == "ret") { returned = true; if (!i.operands.empty()) candidate.result = i.operands[0]; continue; }
+            bool memory = (i.opcode == "load" || i.opcode == "store") && wordType(i.type);
+            bool division = (i.opcode == "binary./" || i.opcode == "binary.%") && integerType(i.type);
+            if ((!irPure(i) && !memory && !division) || i.opcode == "phi") { valid = false; break; }
+            cost += memory ? 2 : 1;
+            // Conservative code-size allowance, independent of source length.
+            // Address construction can require two machine instructions.
+            candidate.bytes += i.opcode == "element_addr" ? 16 : memory || division ? 12 : 8;
             candidate.body.push_back(std::move(i));
         }
-        if (valid && !candidate.result.empty() && candidate.body.size() <= 3) candidates.emplace(f.name, std::move(candidate));
+        if (valid && returned && cost <= 16 && candidate.body.size() <= 12) candidates.emplace(f.name, std::move(candidate));
     }
     for (auto& f : module.functions) {
         if (f.mode != FunctionMode::Normal) continue;
-        size_t budget = 24; Replacements replacements;
+        size_t budget = 96, byteBudget = 384; Replacements replacements;
         for (auto& b : f.blocks) {
             std::vector<IRInstruction> kept;
             for (auto& i : b.instructions) {
                 rewrite(i, replacements);
                 auto found = i.opcode == "call" ? candidates.find(i.operands[0]) : candidates.end();
-                if (found == candidates.end() || found->first == f.name || found->second.args.size() != i.callArguments.size() || budget < found->second.body.size() + 1) { kept.push_back(std::move(i)); continue; }
+                if (found == candidates.end() || found->first == f.name || found->second.args.size() != i.callArguments.size() ||
+                    budget < found->second.body.size() + 1 || byteBudget < found->second.bytes) { kept.push_back(std::move(i)); continue; }
                 const auto& candidate = found->second; Replacements arguments;
                 for (size_t k = 0; k < candidate.args.size(); ++k) arguments[candidate.args[k]] = i.callArguments[k].value;
                 for (const auto& original : candidate.body) {
                     auto clone = original; rewrite(clone, arguments);
-                    clone.result = "%opt" + std::to_string(next++); arguments[original.result] = clone.result;
+                    if (!clone.result.empty()) { clone.result = "%opt" + std::to_string(next++); arguments[original.result] = clone.result; }
                     kept.push_back(std::move(clone));
                 }
-                replacements[i.result] = resolve(candidate.result, arguments);
+                if (!i.result.empty()) replacements[i.result] = resolve(candidate.result, arguments);
                 budget -= candidate.body.size() + 1;
+                byteBudget -= candidate.bytes;
             }
             b.instructions = std::move(kept);
         }
         rewrite(f, replacements);
+    }
+}
+// Delay a pure increment until after the last use of its old value. This lets
+// two-address allocation coalesce a postfix update with its loop-carried phi.
+void sinkUpdates(IRFunction& f) {
+    for (auto& b : f.blocks) for (size_t k = 0; k + 1 < b.instructions.size(); ++k) {
+        const auto update = b.instructions[k];
+        if ((update.opcode != "add" && update.opcode != "sub" && update.opcode != "binary.+" && update.opcode != "binary.-") ||
+            !wordType(update.type) || update.operands.size() != 2 || !number(update.operands[1])) continue;
+        size_t last = k;
+        Names oldValues {update.operands[0]};
+        for (size_t j = k + 1; j + 1 < b.instructions.size(); ++j) {
+            const auto& i = b.instructions[j];
+            if (i.opcode == "asm" || i.opcode == "asm_read" || i.opcode == "call" || i.opcode == "call_raw") break;
+            auto values = irValueUses(i);
+            if (std::find(values.begin(), values.end(), update.result) != values.end()) break;
+            bool old = false;
+            for (const auto& v : values) old = old || oldValues.count(v);
+            if (old) {
+                last = j;
+                if (irPure(i)) oldValues.insert(i.result);
+            }
+        }
+        if (last > k) {
+            b.instructions.erase(b.instructions.begin() + k);
+            b.instructions.insert(b.instructions.begin() + last, update);
+        }
+    }
+}
+// Rotate a simple two-block natural loop. The original header is the zero-trip
+// guard; its phis move to the body, and an integer-only test is cloned at the
+// latch. Loads, FP status, assembly and externally visible live-outs forbid it.
+void rotateLoops(IRFunction& f, size_t& next) {
+    IRControlFlow cfg(f);
+    for (size_t h = 1; h < f.blocks.size(); ++h) {
+        const auto original = f.blocks[h];
+        const auto& term = original.instructions.back();
+        if (term.opcode != "br_if" || cfg.predecessors[h].size() != 2) continue;
+        auto body = cfg.indices.at(term.operands[1]), exit = cfg.indices.at(term.operands[2]);
+        if (body == h || exit == h || body == exit || cfg.predecessors[body] != std::set<size_t>{h} ||
+            cfg.successors[body] != std::set<size_t>{h} || f.blocks[body].instructions.front().opcode == "phi") continue;
+        std::vector<size_t> outside;
+        for (auto p : cfg.predecessors[h]) if (p != body) outside.push_back(p);
+        if (outside.size() != 1 || !cfg.dominators[body].count(h)) continue;
+        Names defined;
+        bool safe = true;
+        for (size_t k = 0; k + 1 < original.instructions.size(); ++k) {
+            const auto& i = original.instructions[k];
+            if (!irPure(i) || (i.opcode != "phi" && i.opcode.find("compare.") != 0 &&
+                i.opcode.find("truth<") != 0 && i.opcode.find("logical_not<") != 0)) safe = false;
+            defined.insert(i.result);
+        }
+        for (size_t b = 0; b < f.blocks.size(); ++b) if (b != h && b != body)
+            for (const auto& i : f.blocks[b].instructions) for (const auto& v : irValueUses(i)) if (defined.count(v)) safe = false;
+        for (const auto& i : original.instructions) if (i.opcode != "phi" && !i.result.empty())
+            for (const auto& use : f.blocks[body].instructions) for (const auto& v : irValueUses(use)) if (v == i.result) safe = false;
+        if (!safe) continue;
+        Replacements initial, following;
+        std::vector<IRInstruction> phis, guard, latch;
+        for (const auto& i : original.instructions) if (i.opcode == "phi") {
+            auto phi = i;
+            for (auto& input : phi.operands) {
+                auto [v, pred] = irPhiInput(input);
+                if (cfg.indices.at(pred) == body) following[i.result] = v;
+                else { initial[i.result] = v; input = "[" + v + ", " + original.label + "]"; }
+            }
+            phis.push_back(std::move(phi));
+        }
+        for (const auto& i : original.instructions) if (i.opcode != "phi") {
+            auto first = i, again = i;
+            rewrite(first, initial); rewrite(again, following);
+            if (!i.result.empty()) {
+                first.result = "%opt" + std::to_string(next++); initial[i.result] = first.result;
+                again.result = "%opt" + std::to_string(next++); following[i.result] = again.result;
+            }
+            guard.push_back(std::move(first)); latch.push_back(std::move(again));
+        }
+        // A direct header exit and a latch exit now both reach the old exit.
+        // Existing exit phis have no header-defined operands (checked above).
+        for (auto& i : f.blocks[exit].instructions) if (i.opcode == "phi") {
+            auto inputs = i.operands;
+            for (const auto& input : inputs) {
+                auto [v, pred] = irPhiInput(input);
+                if (pred == original.label) i.operands.push_back("[" + v + ", " + f.blocks[body].label + "]");
+            }
+        }
+        auto& instructions = f.blocks[body].instructions;
+        instructions.pop_back(); instructions.insert(instructions.begin(), phis.begin(), phis.end());
+        instructions.insert(instructions.end(), latch.begin(), latch.end());
+        f.blocks[h].instructions = std::move(guard);
+        cfg = IRControlFlow(f);
+    }
+}
+void loopPreheaders(IRFunction& f, size_t& next) {
+    // Split only a unique entering edge; multiple entering values need a new
+    // phi merge and are deliberately left to a future loop canonicalizer.
+    IRControlFlow cfg(f);
+    for (size_t h = 1; h < f.blocks.size(); ++h) {
+        std::vector<size_t> outside; bool loop = false;
+        for (auto p : cfg.predecessors[h]) {
+            if (cfg.dominators[p].count(h)) loop = true; else outside.push_back(p);
+        }
+        if (!loop || outside.size() != 1 || cfg.successors[outside[0]].size() == 1) continue;
+        auto source = f.blocks[outside[0]].label, target = f.blocks[h].label;
+        auto name = "opt.preheader." + std::to_string(next++);
+        auto& term = f.blocks[outside[0]].instructions.back();
+        if (term.opcode == "br_if") {
+            for (size_t k = 1; k < term.operands.size(); ++k) if (term.operands[k] == target) term.operands[k] = name;
+        } else if (term.opcode == "switch") {
+            for (size_t k = 1; k < term.operands.size(); k += 2) if (term.operands[k] == target) term.operands[k] = name;
+        } else continue;
+        for (auto& i : f.blocks[h].instructions) if (i.opcode == "phi") for (auto& input : i.operands) {
+            auto [value, pred] = irPhiInput(input); if (pred == source) input = "[" + value + ", " + name + "]";
+        }
+        IRBlock pre; pre.label = name; pre.terminated = true;
+        pre.instructions.push_back({{}, "br", Type{}, {target}, term.location});
+        f.blocks.insert(f.blocks.begin() + h, std::move(pre)); ++h;
+        cfg = IRControlFlow(f);
     }
 }
 void hoist(IRFunction& f) {
@@ -556,7 +880,86 @@ void hoist(IRFunction& f) {
         }
     }
 }
-void reduceLoopAddresses(IRFunction& f, size_t& next) {
+// Memory LICM needs an object-and-bounds proof. A mutable pointer's initializer
+// is not that proof: unknown pointer stores (including wrapping framebuffer
+// addresses) keep every potentially aliased global load inside the loop.
+void hoistLoads(IRFunction& f, const CompilerContext& c) {
+    // Explicit placement can put a declaration in device memory; an ordinary
+    // global name alone then does not prove a non-observable RAM read.
+    for (const auto& l : c.ir.layout) if (l.kind == "address" || l.kind == "address_expr") return;
+    for (const auto& function : c.ir.functions) if (function.mode == FunctionMode::Interrupt) return;
+    std::map<std::string, const IRInstruction*> defs;
+    std::map<std::string, uint64_t> sizes;
+    std::map<std::string, std::optional<uint32_t>> locations;
+    for (const auto& g : c.ir.globals) { sizes[g.name] = g.size; locations[g.name] = g.address; }
+    auto disjoint = [&](const std::string& a, const std::string& b) {
+        if (a == b) return false;
+        if (locations.count(a) && locations.count(b) && locations.at(a) && locations.at(b)) {
+            uint64_t first = *locations.at(a), second = *locations.at(b);
+            if (first + sizes.at(a) > uint64_t(UINT32_MAX) + 1 || second + sizes.at(b) > uint64_t(UINT32_MAX) + 1) return false;
+            return first + sizes.at(a) <= second || second + sizes.at(b) <= first;
+        }
+        return true;
+    };
+    for (const auto& b : f.blocks) for (const auto& i : b.instructions) {
+        if (!i.result.empty()) defs[i.result] = &i;
+        if (i.opcode == "alloca") sizes[i.result] = *number(i.operands[0]);
+    }
+    IRIntegerRanges ranges(f);
+    struct Range { std::string root; uint64_t end; };
+    std::function<std::optional<Range>(const std::string&, size_t)> object = [&](const std::string& v, size_t depth) -> std::optional<Range> {
+        if (depth > defs.size()) return {};
+        if (sizes.count(v)) return Range{v, 0};
+        auto found = defs.find(v); if (found == defs.end()) return {};
+        const auto& i = *found->second;
+        if (i.opcode != "field_addr" && i.opcode != "element_addr") return {};
+        auto base = object(i.operands[0], depth + 1); if (!base) return {};
+        uint64_t offset = ranges.get(i.operands[1]).second;
+        if (i.opcode == "element_addr") {
+            auto stride = number(i.operands[2]); if (!stride) return {};
+            offset *= *stride;
+        }
+        if (offset > UINT32_MAX || base->end + offset > sizes.at(base->root)) return {};
+        base->end += offset; return base;
+    };
+    IRControlFlow cfg(f);
+    for (size_t h = 1; h < f.blocks.size(); ++h) {
+        if (!cfg.successors[h].count(h) || cfg.predecessors[h].size() != 2) continue;
+        size_t pre = h;
+        for (auto p : cfg.predecessors[h]) if (p != h && cfg.successors[p].size() == 1) pre = p;
+        if (pre == h) continue;
+        Names modified;
+        bool safe = true;
+        for (const auto& i : f.blocks[h].instructions) {
+            if (i.opcode == "store") {
+                auto dest = object(i.operands[1], 0);
+                auto bytes = i.type.kind == Type::Kind::Pointer ? 4u :
+                    i.type.name == "uint8" || i.type.name == "int8" || i.type.name == "char" || i.type.name == "bool" ? 1u :
+                    i.type.name == "uint16" || i.type.name == "int16" ? 2u : 4u;
+                if (!wordType(i.type) || !dest || dest->end + bytes > sizes.at(dest->root)) safe = false;
+                else modified.insert(dest->root);
+            } else if (i.opcode != "load" && i.opcode != "br_if" && !irPure(i)) safe = false;
+        }
+        if (!safe) continue;
+        bool beforeEffects = true;
+        std::vector<IRInstruction> kept;
+        for (auto& i : f.blocks[h].instructions) {
+            bool move = beforeEffects && i.opcode == "load" && wordType(i.type) &&
+                i.operands[0][0] == '@' && sizes.count(i.operands[0]) && !modified.count(i.operands[0]);
+            if (move) for (const auto& root : modified) move = move && disjoint(i.operands[0], root);
+            if (move) {
+                auto& target = f.blocks[pre].instructions; target.insert(target.end() - 1, std::move(i));
+            } else {
+                beforeEffects = beforeEffects && irPure(i);
+                kept.push_back(std::move(i));
+            }
+        }
+        f.blocks[h].instructions = std::move(kept);
+        // The definition pointers above are invalid after vector compaction.
+        return;
+    }
+}
+void reduceLoopAddresses(IRFunction& f, size_t& next, bool scalarRecurrences = true) {
     IRControlFlow cfg(f);
     std::map<std::string, std::pair<size_t, IRInstruction>> definitions;
     Names arguments;
@@ -594,19 +997,34 @@ void reduceLoopAddresses(IRFunction& f, size_t& next) {
             for (auto b : loop) {
                 auto original = f.blocks[b].instructions;
                 for (const auto& address : original) {
-                    if (address.opcode != "element_addr" || address.operands[1] != induction.result || !number(address.operands[2]) || replacements.count(address.result)) continue;
-                    auto stride = *number(address.operands[2]);
+                    bool pointer = address.opcode == "element_addr";
+                    bool multiply = address.opcode == "binary.*", shift = address.opcode == "binary.<<";
+                    // Newly inlined single-use scalar chains already stay in
+                    // EAX. Replacing a native multiply with another carried phi
+                    // adds setup/edge work without reducing its instruction count.
+                    if (!pointer && !scalarRecurrences) continue;
+                    if ((!pointer && !multiply && !shift) || replacements.count(address.result) ||
+                        (!pointer && (address.type.kind != Type::Kind::Value || (address.type.name != "int32" && address.type.name != "uint32")))) continue;
+                    // A recurrence adds a live value. With several existing
+                    // loop-carried values it commonly replaces a native multiply
+                    // with spills/edge moves, increasing both size and work.
+                    if (!pointer && std::count_if(f.blocks[header].instructions.begin(), f.blocks[header].instructions.end(), [](const IRInstruction& i) { return i.opcode == "phi"; }) > 1) continue;
+                    auto index = pointer ? 1u : 0u, scale = pointer ? 2u : 1u;
+                    if (address.operands.size() <= scale || address.operands[index] != induction.result || !number(address.operands[scale])) continue;
+                    auto stride = *number(address.operands[scale]);
+                    if (shift) { if (stride >= 32) continue; stride = uint32_t(1) << stride; }
                     // Scales 1/2/4 already fit TKY's memory operand. A recurrence
                     // is useful for packed structures whose stride needs a multiply.
-                    if (stride == 1 || stride == 2 || stride == 4 || !stride) continue;
-                    auto base = address.operands[0];
-                    auto d = definitions.find(base);
-                    if (d != definitions.end() && !cfg.dominators[pre].count(d->second.first)) continue;
-                    if (d == definitions.end() && base[0] == '%' && !arguments.count(base)) continue;
+                    if (!stride || stride == 1 || (pointer && (stride == 2 || stride == 4))) continue;
+                    if (pointer) {
+                        auto base = address.operands[0]; auto d = definitions.find(base);
+                        if (d != definitions.end() && !cfg.dominators[pre].count(d->second.first)) continue;
+                        if (d == definitions.end() && base[0] == '%' && !arguments.count(base)) continue;
+                    }
                     auto first = "%opt" + std::to_string(next++), phi = "%opt" + std::to_string(next++), following = "%opt" + std::to_string(next++);
-                    IRInstruction start {first, "element_addr", address.type, {base, initial, address.operands[2]}, address.location};
+                    auto start = address; start.result = first; start.operands[index] = initial;
                     IRInstruction recurrence {phi, "phi", address.type, {"[" + first + ", " + f.blocks[pre].label + "]", "[" + following + ", " + f.blocks[latch].label + "]"}, address.location};
-                    IRInstruction advance {following, "field_addr", address.type, {phi, std::to_string(step * stride)}, address.location};
+                    IRInstruction advance {following, pointer ? "field_addr" : "binary.+", address.type, {phi, std::to_string(step * stride)}, address.location};
                     auto& preIns = f.blocks[pre].instructions; preIns.insert(preIns.end() - 1, std::move(start));
                     f.blocks[header].instructions.insert(f.blocks[header].instructions.begin(), std::move(recurrence));
                     auto& latchIns = f.blocks[latch].instructions; latchIns.insert(latchIns.end() - 1, std::move(advance));
@@ -617,6 +1035,45 @@ void reduceLoopAddresses(IRFunction& f, size_t& next) {
     }
     rewrite(f, replacements);
     for (auto& b : f.blocks) b.instructions.erase(std::remove_if(b.instructions.begin(), b.instructions.end(), [&](const IRInstruction& i) { return replacements.count(i.result); }), b.instructions.end());
+}
+void shareAffineAddresses(IRFunction& f) {
+    struct Definition { size_t block, instruction; IRInstruction value; };
+    std::map<std::string, Definition> definitions;
+    for (size_t b = 0; b < f.blocks.size(); ++b) for (size_t k = 0; k < f.blocks[b].instructions.size(); ++k) {
+        const auto& i = f.blocks[b].instructions[k]; if (!i.result.empty()) definitions[i.result] = {b, k, i};
+    }
+    IRControlFlow cfg(f);
+    struct Address { size_t block, instruction; std::string result; Type type; uint32_t offset; };
+    std::map<std::string, std::vector<Address>> available;
+    for (size_t b = 0; b < f.blocks.size(); ++b) for (size_t k = 0; k < f.blocks[b].instructions.size(); ++k) {
+        auto& i = f.blocks[b].instructions[k];
+        if (i.opcode != "element_addr" || i.operands.size() != 3) continue;
+        auto stride = number(i.operands[2]);
+        // Native scales already share their index through direct memory operands.
+        // Materializing a common pointer would add work and register pressure.
+        if (!stride || !*stride || *stride == 1 || *stride == 2 || *stride == 4) continue;
+        auto index = i.operands[1]; uint32_t offset = 0;
+        for (unsigned depth = 0; depth < 16; ++depth) {
+            auto d = definitions.find(index); if (d == definitions.end()) break;
+            const auto& inner = d->second.value;
+            if (inner.type.kind != Type::Kind::Value || (inner.type.name != "int32" && inner.type.name != "uint32")) break;
+            if (inner.opcode == "cast<int32>" || inner.opcode == "cast<uint32>") { index = inner.operands[0]; continue; }
+            if (inner.operands.size() != 2 || !number(inner.operands[1])) break;
+            auto n = *number(inner.operands[1]);
+            if (inner.opcode == "binary.+" || inner.opcode == "add") offset += n;
+            else if (inner.opcode == "binary.-" || inner.opcode == "sub") offset -= n;
+            else break;
+            index = inner.operands[0];
+        }
+        auto key = i.operands[0] + ":" + index + ":" + std::to_string(*stride);
+        auto& entries = available[key];
+        auto previous = std::find_if(entries.begin(), entries.end(), [&](const Address& a) {
+            return a.type == i.type && (a.block == b ? a.instruction < k : cfg.dominators[b].count(a.block));
+        });
+        if (previous != entries.end()) {
+            i.opcode = "field_addr"; i.operands = {previous->result, std::to_string((offset - previous->offset) * *stride)};
+        } else entries.push_back({b, k, i.result, i.type, offset});
+    }
 }
 }
 
@@ -720,6 +1177,130 @@ IRLiveness::IRLiveness(const IRFunction& f) {
             interference[p.first].insert(v); interference[v].insert(p.first);
         }
 }
+IRIntegerRanges::Range IRIntegerRanges::get(const std::string& value) const {
+    if (auto n = number(value)) return {*n, *n};
+    auto found = values.find(value);
+    return found == values.end() ? Range{0, UINT32_MAX} : found->second;
+}
+IRIntegerRanges::IRIntegerRanges(const IRFunction& f) {
+    auto typeRange = [](const Type& type) -> Range {
+        if (type.kind != Type::Kind::Value) return {0, UINT32_MAX};
+        if (type.name == "bool") return {0, 1};
+        if (type.name == "char" || type.name == "uint8") return {0, 255};
+        if (type.name == "uint16") return {0, 65535};
+        return {0, UINT32_MAX};
+    };
+    std::map<std::string, std::pair<size_t, const IRInstruction*>> definitions;
+    for (const auto& p : f.parameters) values[p.first] = typeRange(p.second);
+    for (size_t b = 0; b < f.blocks.size(); ++b) for (const auto& i : f.blocks[b].instructions) {
+        if (i.result.empty()) continue;
+        values[i.result] = i.opcode == "alloca" ? Range{0, UINT32_MAX} : typeRange(i.type);
+        definitions[i.result] = {b, &i};
+    }
+    IRControlFlow cfg(f);
+    // A positive induction step is safe only if every backedge execution passes
+    // a signed upper-bound test that prevents wrapping. Do not infer ranges by
+    // assuming an initially positive, unconstrained phi stays positive forever.
+    for (size_t h = 0; h < f.blocks.size(); ++h) for (const auto& phi : f.blocks[h].instructions) {
+        if (phi.opcode != "phi" || (phi.type.name != "uint32" && phi.type.name != "int32") ||
+            phi.operands.size() != 2 || !cfg.successors[h].count(h)) continue;
+        std::string initial, updated;
+        for (const auto& input : phi.operands) {
+            auto [v, pred] = irPhiInput(input); (pred == f.blocks[h].label ? updated : initial) = v;
+        }
+        auto start = number(initial); auto d = definitions.find(updated);
+        if (!start || d == definitions.end() || d->second.first != h) continue;
+        const auto& increment = *d->second.second;
+        if ((increment.opcode != "add" && increment.opcode != "binary.+") || increment.operands.size() != 2 || increment.operands[0] != phi.result) continue;
+        auto step = number(increment.operands[1]); if (!step || !*step) continue;
+        const auto& branch = f.blocks[h].instructions.back();
+        if (branch.opcode != "br_if" || branch.operands[1] != f.blocks[h].label) continue;
+        auto condition = branch.operands[0];
+        for (unsigned depth = 0; depth < 16; ++depth) {
+            auto found = definitions.find(condition); if (found == definitions.end() || found->second.first != h) break;
+            const auto& test = *found->second.second;
+            if (test.opcode.find("truth<") == 0) { condition = test.operands[0]; continue; }
+            if (test.opcode != "compare.<<" + phi.type.name + ">" || test.operands[0] != updated) break;
+            auto bound = number(test.operands[1]);
+            uint64_t limit = phi.type.name == "int32" ? uint64_t(INT32_MAX) : uint64_t(UINT32_MAX);
+            if (bound && *bound && *start < *bound && uint64_t(*bound - 1) + *step <= limit)
+                values[phi.result] = {*start, *bound - 1};
+            break;
+        }
+    }
+    for (size_t h = 0; h < f.blocks.size(); ++h) for (const auto& phi : f.blocks[h].instructions) {
+        if (phi.opcode != "phi" || phi.type.name != "int32" || phi.operands.size() != 2) continue;
+        std::string initial, updated; size_t latch = SIZE_MAX;
+        for (const auto& op : phi.operands) {
+            auto [v, p] = irPhiInput(op); auto pred = cfg.indices.at(p);
+            if (cfg.dominators[pred].count(h)) { updated = v; latch = pred; } else initial = v;
+        }
+        auto start = number(initial); auto d = definitions.find(updated);
+        if (!start || *start > INT32_MAX || latch == SIZE_MAX || d == definitions.end() || d->second.first != latch) continue;
+        const auto& increment = *d->second.second;
+        if ((increment.opcode != "binary.+" && increment.opcode != "add") || increment.operands.size() != 2 || increment.operands[0] != phi.result) continue;
+        auto step = number(increment.operands[1]); if (!step || !*step || *step > INT32_MAX) continue;
+        for (size_t b = 0; b < f.blocks.size(); ++b) {
+            const auto& branch = f.blocks[b].instructions.back();
+            if (branch.opcode != "br_if" || !cfg.dominators[b].count(h)) continue;
+            auto yes = cfg.indices.at(branch.operands[1]);
+            if (cfg.predecessors[yes].size() != 1 || !cfg.dominators[latch].count(yes)) continue;
+            auto condition = branch.operands[0];
+            for (unsigned depth = 0; depth < 16; ++depth) {
+                auto c = definitions.find(condition); if (c == definitions.end()) break;
+                const auto& test = *c->second.second;
+                if (test.opcode.find("truth<") == 0 && test.operands.size() == 1) { condition = test.operands[0]; continue; }
+                if ((test.opcode != "compare.<<int32>" && test.opcode != "compare.<=<int32>") ||
+                    test.operands.size() != 2 || test.operands[0] != phi.result) break;
+                auto bound = number(test.operands[1]);
+                if (!bound || *bound > INT32_MAX || (!*bound && test.opcode == "compare.<<int32>")) break;
+                uint64_t upper = uint64_t(*bound) - (test.opcode == "compare.<<int32>" ? 1 : 0) + *step;
+                if (upper <= INT32_MAX) values[phi.result] = {std::min(*start, uint32_t(upper)), std::max(*start, uint32_t(upper))};
+                break;
+            }
+        }
+    }
+    for (unsigned iteration = 0; iteration < 16; ++iteration) {
+        bool changed = false;
+        for (const auto& b : f.blocks) for (const auto& i : b.instructions) {
+            if (i.result.empty() || i.opcode == "alloca" || !integerType(i.type)) continue;
+            Range range = typeRange(i.type);
+            auto a = i.operands.empty() ? Range{0, UINT32_MAX} : get(i.operands[0]);
+            auto z = i.operands.size() < 2 ? Range{0, UINT32_MAX} : get(i.operands[1]);
+            const auto& op = i.opcode;
+            if (op == "phi") {
+                range = {UINT32_MAX, 0};
+                for (const auto& input : i.operands) { auto r = get(irPhiInput(input).first); range.first = std::min(range.first, r.first); range.second = std::max(range.second, r.second); }
+            } else if (op.find("compare.") == 0 || op.find("truth<") == 0 || op.find("logical_not<") == 0) range = {0, 1};
+            else if (op.find("cast<") == 0 && typedInteger(op)) {
+                if (canonical(a.first, i.type) == a.first && canonical(a.second, i.type) == a.second &&
+                    ((i.type.name != "int8" && i.type.name != "int16") || a.second <= (i.type.name == "int8" ? 127u : 32767u))) range = a;
+            } else if (op == "binary.&") range = {0, std::min(a.second, z.second)};
+            else if ((op == "binary.+" || op == "add") && uint64_t(a.second) + z.second <= UINT32_MAX)
+                range = {a.first + z.first, a.second + z.second};
+            else if ((op == "binary.-" || op == "sub") && a.first >= z.second)
+                range = {a.first - z.second, a.second - z.first};
+            else if (op == "binary.*" && uint64_t(a.second) * z.second <= UINT32_MAX)
+                range = {uint32_t(uint64_t(a.first) * z.first), uint32_t(uint64_t(a.second) * z.second)};
+            else if (op == "binary.>>" && z.first == z.second && (i.type.name != "int32" || a.second <= INT32_MAX))
+                range = z.first >= 32 ? Range{0, 0} : Range{a.first >> z.first, a.second >> z.first};
+            else if (op == "binary.<<" && z.first == z.second) {
+                if (z.first >= 32) range = {0, 0};
+                else if ((uint64_t(a.second) << z.first) <= UINT32_MAX) range = {a.first << z.first, a.second << z.first};
+            } else if ((op == "binary./" || op == "binary.%") && z.first &&
+                (i.type.name != "int32" || (a.second <= INT32_MAX && z.second <= INT32_MAX)))
+                range = op == "binary./" ? Range{a.first / z.second, a.second / z.first} : Range{0, std::min(a.second, z.second - 1)};
+            // Narrow arithmetic wraps at its declared width.
+            auto limit = typeRange(i.type);
+            if (range.second > limit.second || (i.type.name == "int8" && range.second > 127) ||
+                (i.type.name == "int16" && range.second > 32767)) range = limit;
+            auto old = values.at(i.result);
+            range = {std::max(old.first, range.first), std::min(old.second, range.second)};
+            if (range.first <= range.second && range != old) { values[i.result] = range; changed = true; }
+        }
+        if (!changed) break;
+    }
+}
 bool OptimizationPass::verify(CompilerContext& c) const {
     if (c.errors.hasFailed()) return false;
     for (const auto& f : c.ir.functions) try {
@@ -736,6 +1317,17 @@ bool OptimizationPass::verify(CompilerContext& c) const {
                 if (i.opcode != "phi") pastPhi = true;
                 if (!i.result.empty() && (parameters.count(i.result) || !definitions.emplace(i.result, std::make_pair(k, j)).second)) throw std::runtime_error("duplicate IR result");
                 if ((i.opcode == "call" || i.opcode == "call_raw") && i.callArguments.size() + 1 != i.operands.size()) throw std::runtime_error("invalid call metadata");
+                if (i.opcode == "asm_read") {
+                    static const Names sources {"al","ah","ax","eax","bl","bh","bx","ebx","cl","ch","cx","ecx","si","di"};
+                    if (i.operands.size() != 2 || !sources.count(i.operands[0]) || !wordType(i.type) || i.type.name == "bool" ||
+                        !j || (f.blocks[k].instructions[j - 1].opcode != "asm" && f.blocks[k].instructions[j - 1].opcode != "asm_read"))
+                        throw std::runtime_error("invalid assembly capture placement or type");
+                    const auto& reg = i.operands[0];
+                    unsigned bytes = reg.size() == 2 && (reg[1] == 'l' || reg[1] == 'h') ? 1 : reg.size() == 2 && reg[1] == 'x' ? 2 : 4;
+                    unsigned storage = i.type.name == "int8" || i.type.name == "uint8" || i.type.name == "char" ? 1 :
+                        i.type.name == "int16" || i.type.name == "uint16" ? 2 : 4;
+                    if (i.operands[1] != std::to_string(bytes) || bytes > storage) throw std::runtime_error("invalid assembly capture width");
+                }
             }
         }
         auto check = [&](const std::string& v, size_t k, size_t j, bool edge) {
@@ -793,21 +1385,40 @@ bool OptimizationPass::run(CompilerContext& c) const {
             if (i.result.find("%opt") == 0 && i.result.size() > 4 && i.result.find_first_not_of("0123456789", 4) == std::string::npos)
                 next = std::max(next, size_t(std::stoull(i.result.substr(4))) + 1);
         for (auto& f : c.ir.functions) {
-            cleanCFG(f); splitAggregates(f, c, next); promote(f, next);
+            cleanCFG(f); extractAssemblyOutputs(f, next); splitAggregates(f, c, next); promote(f, next);
             for (unsigned iteration = 0; iteration < 16; ++iteration) {
-                bool changed = simplify(f);
+                bool changed = combineInstructions(f);
+                changed = simplify(f) || changed;
+                changed = simplifyRanges(f) || changed;
                 changed = dominateCSE(f) || changed;
                 changed = localMemory(f) || changed;
+                changed = deadStores(f) || changed;
                 changed = eliminateDead(f) || changed;
                 if (!changed) break;
             }
-            reduceLoopAddresses(f, next); hoist(f);
+            shareAffineAddresses(f); loopPreheaders(f, next); reduceLoopAddresses(f, next); hoist(f);
             for (unsigned iteration = 0; iteration < 4; ++iteration) if (!simplify(f) && !eliminateDead(f)) break;
         }
         inlineSmall(c.ir, next);
-        for (auto& f : c.ir.functions) for (unsigned iteration = 0; iteration < 8; ++iteration) {
-            bool changed = simplify(f); changed = eliminateDead(f) || changed;
-            if (!changed) break;
+        for (auto& f : c.ir.functions) {
+            splitAggregates(f, c, next); promote(f, next);
+            for (unsigned iteration = 0; iteration < 8; ++iteration) {
+                bool changed = combineInstructions(f);
+                changed = simplify(f) || changed;
+                changed = simplifyRanges(f) || changed;
+                changed = dominateCSE(f) || changed;
+                changed = localMemory(f) || changed;
+                changed = deadStores(f) || changed;
+                changed = eliminateDead(f) || changed;
+                if (!changed) break;
+            }
+            shareAffineAddresses(f); loopPreheaders(f, next); reduceLoopAddresses(f, next, false); hoist(f);
+            sinkUpdates(f); rotateLoops(f, next); loopPreheaders(f, next); hoistLoads(f, c);
+            for (unsigned iteration = 0; iteration < 8; ++iteration) {
+                bool changed = simplify(f);
+                changed = eliminateDead(f) || changed;
+                if (!changed) break;
+            }
         }
     } catch (const std::exception& e) { c.errors.add({}, "optimization", e.what()); return false; }
     return verify(c);

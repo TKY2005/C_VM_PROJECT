@@ -183,6 +183,25 @@ std::optional<int64_t> CompilerContext::constant(Expression& e) {
         if (id && id < symbols.size() && symbols[id].kind == Symbol::Kind::Section && symbols[id].address) return *symbols[id].address;
         return {};
     }
+    if (e.kind == K::BitConcat && e.operands[0]->bitWidth && e.operands[1]->bitWidth) {
+        auto left = constant(*e.operands[0]), right = constant(*e.operands[1]);
+        if (!left || !right) return {};
+        const auto width = *e.operands[1]->bitWidth;
+        const auto mask = uint32_t((uint64_t(1) << width) - 1);
+        const auto leftMask = uint32_t((uint64_t(1) << *e.operands[0]->bitWidth) - 1);
+        return int64_t((width == 32 ? 0u : (uint32_t(*left) & leftMask) << width) | (uint32_t(*right) & mask));
+    }
+    if (e.kind == K::BitExtract && integer(e.type)) {
+        auto source = constant(*e.operands[0]), low = constant(*e.operands[1]), high = constant(*e.operands[2]);
+        if (!source || !low || !high || *low < 0 || *high < *low ||
+            uint64_t(*high) >= sizeOf(e.type, e.token) * 8) return {};
+        auto bits = (uint32_t(*source) >> *low) & uint32_t((uint64_t(1) << (*high - *low + 1)) - 1);
+        if (e.type.name == "bool") return bits != 0;
+        const auto width = sizeOf(e.type, e.token) * 8;
+        if ((e.type.name == "int8" || e.type.name == "int16" || e.type.name == "int32") &&
+            (bits & (uint32_t(1) << (width - 1)))) return int64_t(bits) - (int64_t(1) << width);
+        return int64_t(bits);
+    }
     if (e.kind == K::Cast && integer(e.type)) {
         auto value = constant(*e.operands[0]); if (!value) return {};
         auto name = e.type.name;

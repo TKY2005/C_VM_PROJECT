@@ -1,6 +1,7 @@
 #include<stdlib.h>
 #include<stdint.h>
 #include<stdbool.h>
+#include<stdatomic.h>
 #include<string.h>
 #include<ctype.h>
 #include<pthread.h>
@@ -28,16 +29,23 @@ bool ui_mode;
 uint32_t vm_entry = 0;
 tky_hashmap* vm_settings = NULL;
 interrupt_controller vm_ic;
+dc_thread* vm_dc = NULL;
 pthread_t* timer_thread;
 vm_display* display;
 display_arg display_arguments = {0};
+static atomic_bool reset_requested = ATOMIC_VAR_INIT(false);
 
 void vm_init(int memsize) {
+    if (vm_dc != NULL) {
+        dc_destroy(vm_dc);
+        vm_dc = NULL;
+    }
     if (display != NULL) {
         if (window_close(display) != 0) return;
         display = NULL;
         display_arguments = (display_arg){0};
     }
+    atomic_store(&reset_requested, false);
     if (vm_memory.ram != NULL && vm_memory.bios_rom != NULL && vm_memory.fb != NULL) mem_destroy(&vm_memory);
     if (vm_cpu) CPU_reset_state(vm_cpu);
     else {
@@ -61,6 +69,7 @@ void vm_init(int memsize) {
     vm_entry = vm_conf.entrypoint;
 
     vm_ic = ic_init();
+    vm_dc = dc_init();
 
     display = window_start();
     if (display == NULL) {
@@ -82,6 +91,7 @@ void vm_init(int memsize) {
 }
 
 void vm_init_nomem() {
+    atomic_store(&reset_requested, false);
     union registerfile* regfile = calloc(1, sizeof(union registerfile));
     
     instruction* ins_set = setup_instruction_set();
@@ -92,6 +102,10 @@ void vm_init_nomem() {
 
 void vm_shutdown() {
     clock_shutdown();
+    if (vm_dc != NULL) {
+        dc_destroy(vm_dc);
+        vm_dc = NULL;
+    }
     if (display != NULL) {
         if (window_close(display) != 0) return;
         display = NULL;
@@ -103,11 +117,39 @@ void vm_shutdown() {
     ic_free(&vm_ic);
 }
 
-int vm_boot_sequence(CPU* cpu, memory* mem) {
+void vm_request_reset(void) {
+    atomic_store(&reset_requested, true);
+}
+
+bool vm_reset_pending(void) {
+    return atomic_load(&reset_requested);
+}
+
+static int vm_boot_once(CPU* cpu, memory* mem) {
     cpu->registers->PC = vm_entry;
     cpu->state->CPU_RUNNING = 1;
     //reg_set_flags(cpu->registers, FLG_I); The Software should set this flag through 'sli' instruction
-    CPU_run(cpu, mem);
+    return CPU_run(cpu, mem);
+}
+
+int vm_reset_sequence(CPU* cpu, memory* mem) {
+    if (cpu == NULL || mem == NULL) return CPU_EXEC_FAILURE;
+    clock_timer_stop(timer_thread);
+    ic_reset(&vm_ic);
+    CPU_reset_state(cpu);
+    clock_reset();
+    atomic_store(&reset_requested, false);
+    return vm_boot_once(cpu, mem);
+}
+
+static int vm_finish_run(CPU* cpu, memory* mem, int result) {
+    while (result == CPU_EXEC_RESET) result = vm_reset_sequence(cpu, mem);
+    return result;
+}
+
+int vm_boot_sequence(CPU* cpu, memory* mem) {
+    if (cpu == NULL || mem == NULL) return CPU_EXEC_FAILURE;
+    return vm_finish_run(cpu, mem, vm_boot_once(cpu, mem));
 }
 
 int vm_runf(CPU* cpu, memory* mem, const char* filepath) {
@@ -125,9 +167,9 @@ int vm_runf(CPU* cpu, memory* mem, const char* filepath) {
 
     cpu->state->CPU_RUNNING = 1;
     //reg_set_flags(cpu->registers, FLG_I); The Software should set this flag through 'sli' instruction
-    CPU_run(cpu, mem);
+    int result = vm_finish_run(cpu, mem, CPU_run(cpu, mem));
 
-    return VM_SUCCESS;
+    return result == CPU_EXEC_SUCCESS ? VM_SUCCESS : VM_COULDNT_EXECUTE;
 }
 
 int vm_load_code_file(RAM* target, const char* filepath, uint32_t* entry_dest) {
@@ -207,6 +249,6 @@ int vm_runp(CPU* cpu, memory* mem, uint32_t entry) {
     cpu->state->CPU_RUNNING = 1;
     //reg_set_flags(cpu->registers, FLG_I); The Software should set this flag through 'sli' instruction
 
-    CPU_run(cpu, mem);
-    return VM_SUCCESS;
+    int result = vm_finish_run(cpu, mem, CPU_run(cpu, mem));
+    return result == CPU_EXEC_SUCCESS ? VM_SUCCESS : VM_COULDNT_EXECUTE;
 }

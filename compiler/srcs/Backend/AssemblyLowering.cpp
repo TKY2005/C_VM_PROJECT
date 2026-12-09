@@ -41,6 +41,7 @@ struct Lowering {
     std::set<std::pair<size_t, size_t>> parameterStores;
     std::map<std::string, const IRInstruction*> definitions;
     std::map<std::string, const IRInstruction*> forwardedArguments, callStores;
+    std::map<std::string, const IRInstruction*> forwardedBases;
     std::map<std::string, std::string> aggregateSources;
     std::set<std::pair<size_t, size_t>> selectedInstructions;
     struct Operand {
@@ -63,6 +64,10 @@ struct Lowering {
     std::map<std::string, Operand> immediateValues;
     std::map<std::string, std::string> allocatedRegisters;
     std::map<std::string, std::string> coalescedSlots;
+    std::optional<IRIntegerRanges> integerRanges;
+    size_t blockCount = 0;
+    std::vector<size_t> allocationWeights;
+    std::optional<IRLiveness> allocationLiveness;
     struct PhiCopy { std::string destination, source; Type type; Token location; };
     struct PhiEdge { std::string label, target; std::vector<PhiCopy> copies; };
     std::map<std::pair<size_t, std::string>, PhiEdge> phiEdges;
@@ -352,9 +357,7 @@ struct Lowering {
         auto slot = coalescedSlots.find(value);
         return slot == coalescedSlots.end() ? value : slot->second;
     }
-    void emitPhiEdges() {
-        for (const auto& [key, edge] : phiEdges) {
-            (void)key; label(edge.label);
+    void emitPhiCopies(const PhiEdge& edge) {
             auto pending = edge.copies;
             pending.erase(std::remove_if(pending.begin(), pending.end(), [&](const PhiCopy& p) { return storageIdentity(p.source) == storageIdentity(p.destination); }), pending.end());
             auto move = [&](const PhiCopy& p) {
@@ -386,21 +389,44 @@ struct Lowering {
                 auto cycle = pending.front(); move({*frame->phiScratch, cycle.destination, cycle.type, cycle.location});
                 for (auto& p : pending) if (storageIdentity(p.source) == storageIdentity(cycle.destination)) p.source = *frame->phiScratch;
             }
+    }
+    void emitPhiEdges() {
+        for (const auto& [key, edge] : phiEdges) {
+            (void)key; label(edge.label); emitPhiCopies(edge);
             line("jmp " + block(edge.target));
         }
     }
     void signedDivision(const std::string& left, const std::string& right, bool remainder) {
+        bool positiveLeft = integerRanges && integerRanges->nonnegative(left);
+        bool positiveRight = integerRanges && integerRanges->nonnegative(right);
+        if (positiveLeft && positiveRight) {
+            value(left, "eax"); auto divisor = select(right);
+            if (divisor.kind == Operand::Kind::Immediate) {
+                auto n = uint32_t(std::stoull(divisor.text.literal()));
+                if (n && !(n & (n - 1))) {
+                    if (remainder) line("and eax, " + std::to_string(n - 1));
+                    else { unsigned shift = 0; for (; n > 1; n >>= 1) ++shift; if (shift) line("shr eax, " + std::to_string(shift)); }
+                    return;
+                }
+            }
+            auto source = read(right); line(std::string(remainder ? "rem" : "div") + " eax, " + source); return;
+        }
         value(left, "eax"); auto divisor = scratch.acquire(), sign = scratch.acquire(); value(right, divisor);
         line("mov " + sign + ", eax");
-        if (!remainder) line("xor " + sign + ", " + divisor);
-        auto positiveLeft = temporaryLabel(), positiveRight = temporaryLabel(), done = temporaryLabel();
-        line("cmp eax, 0"); line("jge " + positiveLeft); line("not eax"); line("inc eax"); label(positiveLeft);
-        line("cmp " + divisor + ", 0"); line("jge " + positiveRight);
-        line("not " + divisor); line("inc " + divisor); label(positiveRight);
+        if (!remainder && !positiveRight) line("xor " + sign + ", " + divisor);
+        auto leftReady = temporaryLabel(), rightReady = temporaryLabel(), done = temporaryLabel();
+        if (!positiveLeft) { line("cmp eax, 0"); line("jge " + leftReady); line("not eax"); line("inc eax"); label(leftReady); }
+        if (!positiveRight) {
+            line("cmp " + divisor + ", 0"); line("jge " + rightReady);
+            line("not " + divisor); line("inc " + divisor); label(rightReady);
+        }
         line(std::string(remainder ? "rem" : "div") + " eax, " + divisor);
-        line("cmp " + sign + ", 0"); line("jge " + done); line("not eax"); line("inc eax"); label(done);
+        if (!remainder || !positiveLeft) { line("cmp " + sign + ", 0"); line("jge " + done); line("not eax"); line("inc eax"); label(done); }
     }
     void arithmeticShift(const std::string& left, const std::string& right) {
+        if (integerRanges && integerRanges->nonnegative(left)) {
+            value(left, "eax"); auto count = read(right); line("shr eax, " + count); return;
+        }
         value(left, "eax"); auto count = scratch.acquire(); value(right, count);
         auto positive = temporaryLabel(), done = temporaryLabel();
         line("cmp eax, 0"); line("jge " + positive);
@@ -445,12 +471,19 @@ struct Lowering {
             if (base.kind == Operand::Kind::Address)
                 text = plan.base[0] == '@' ? base.text : objectAddress(plan.base);
             else if (base.kind == Operand::Kind::Immediate) text = base.text;
+            else if (base.kind == Operand::Kind::Register && (plan.index.empty() || base.text.literal() == "si" || base.text.literal() == "di")) text = base.text;
             else {
                 auto reg = scratch.acquire(plan.index.empty() ? ScratchClass::Any : ScratchClass::Base);
-                value(plan.base, reg); text = reg;
+                auto forwarded = forwardedBases.find(plan.base);
+                if (forwarded == forwardedBases.end()) value(plan.base, reg);
+                else line("mov " + reg + ", " + memory(forwarded->second->operands[0], forwarded->second->type));
+                text = reg;
             }
             if (!plan.index.empty()) {
-                auto reg = scratch.acquire(ScratchClass::Index); value(plan.index, reg);
+                auto source = select(plan.index);
+                auto reg = c.optimization == OptimizationLevel::O1 && source.kind == Operand::Kind::Register && source.text.literal() != "si" && source.text.literal() != "di" ?
+                    source.text.literal() : scratch.acquire(ScratchClass::Index);
+                value(plan.index, reg);
                 text += " + " + reg + " * " + std::to_string(plan.scale);
             }
             if (plan.offset) {
@@ -465,6 +498,7 @@ struct Lowering {
             return sizedMemory(type, objectAddress(pointer));
         }
         if (address.kind == Operand::Kind::Immediate) return sizedMemory(type, address.text);
+        if (c.optimization == OptimizationLevel::O1 && address.kind == Operand::Kind::Register) return sizedMemory(type, address.text);
         auto reg = scratch.acquire(); value(pointer, reg); return sizedMemory(type, reg);
     }
     uint32_t canonical(uint32_t bits, const Type& type) const {
@@ -687,24 +721,18 @@ struct Lowering {
                     !addresses.count(previous->result) && !selectedInstructions.count({bi, ii}) &&
                     (c.optimization == OptimizationLevel::O1 || (previous->location.sourceFile == ins.location.sourceFile && previous->location.row == ins.location.row)))
                     registerResults.insert(previous->result);
+                if (previous && c.optimization == OptimizationLevel::O1 &&
+                    (op == "call" || op == "call_raw") && ins.callArguments.size() == 1 &&
+                    ins.callArguments[0].value == previous->result && uses[previous->result] == 1 &&
+                    width(previous->type) == 4 && supported(previous->type) &&
+                    previous->opcode != "phi" && previous->opcode != "alloca" && previous->opcode != "asm_read" &&
+                    !addresses.count(previous->result) && !selectedInstructions.count({bi, ii - 1})) registerResults.insert(previous->result);
                 previous = selectedInstructions.count({bi, ii}) || addresses.count(ins.result) ? nullptr : &ins;
             }
         }
     }
-    void allocateRegisters(const IRFunction& f) {
-        allocatedRegisters.clear();
-        if (c.optimization != OptimizationLevel::O1 || f.mode != FunctionMode::Normal) return;
-        for (const auto& b : f.blocks) for (const auto& i : b.instructions)
-            if (i.opcode == "asm" || i.opcode == "asm_exit") return;
-        // Operand selection can omit a definition and read its original memory
-        // operand at its sole use. Such values have no register definition.
-        std::set<std::string> elided;
-        for (const auto& [b, i] : selectedInstructions)
-            if (!f.blocks[b].instructions[i].result.empty()) elided.insert(f.blocks[b].instructions[i].result);
-        IRControlFlow cfg(f);
-        IRLiveness liveness(f);
-        std::vector<size_t> weights(f.blocks.size(), 1);
-        // Bound the weighting cost while favoring values used in natural loops.
+    std::vector<size_t> loopWeights(const IRFunction& f) const {
+        IRControlFlow cfg(f); std::vector<size_t> weights(f.blocks.size(), 1);
         for (size_t tail = 0; tail < f.blocks.size(); ++tail) for (auto header : cfg.successors[tail]) {
             if (!cfg.dominators[tail].count(header)) continue;
             std::set<size_t> loop {header, tail}; std::vector<size_t> pending;
@@ -715,12 +743,25 @@ struct Lowering {
             }
             for (auto b : loop) weights[b] = std::min(size_t(64), weights[b] * 8);
         }
+        return weights;
+    }
+    void allocateRegisters(const IRFunction& f, size_t registerCount) {
+        allocatedRegisters.clear();
+        if (c.optimization != OptimizationLevel::O1 || f.mode != FunctionMode::Normal) return;
+        if (!registerCount) return;
+        // Operand selection can omit a definition and read its original memory
+        // operand at its sole use. Such values have no register definition.
+        std::set<std::string> elided;
+        for (const auto& [b, i] : selectedInstructions)
+            if (!f.blocks[b].instructions[i].result.empty()) elided.insert(f.blocks[b].instructions[i].result);
+        auto& liveness = *allocationLiveness;
+        const auto& weights = allocationWeights;
         std::map<std::string, size_t> scores;
         std::set<std::string> unsafeAcrossCall;
         for (size_t b = 0; b < f.blocks.size(); ++b) {
             auto live = liveness.outgoing[b];
             for (auto it = f.blocks[b].instructions.rbegin(); it != f.blocks[b].instructions.rend(); ++it) {
-                if (it->opcode == "call" || it->opcode == "call_raw") {
+                if (it->opcode == "call" || it->opcode == "call_raw" || it->opcode == "asm" || it->opcode == "asm_exit") {
                     // Normal direct callees preserve every working register but
                     // EAX. Raw, indirect and special-mode callees are opaque.
                     if (!preservesWorkingRegisters(*it))
@@ -738,26 +779,55 @@ struct Lowering {
                 addresses.count(i.result) || immediateValues.count(i.result) ||
                 registerResults.count(i.result) || unsafeAcrossCall.count(i.result) || elided.count(i.result)) continue;
             auto score = scores[i.result];
-            if (score < (i.opcode == "phi" ? 2u : 3u)) continue;
+            if (score < (i.opcode == "asm_read" ? 1u : i.opcode == "phi" ? 2u : 3u)) continue;
             candidates.push_back({score + (i.opcode == "phi" ? 8 : 0), i.result});
         }
         for (const auto& p : f.parameters)
             if (supported(p.second) && !floatType(p.second) && scores[p.first] >= 3 && !unsafeAcrossCall.count(p.first))
                 candidates.push_back({scores[p.first], p.first});
         std::stable_sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-        const std::vector<std::string> registers {"eex", "efx", "edx"};
+        std::vector<std::string> registers {"eex", "efx", "edx"}; registers.resize(registerCount);
+        // Integer SSA scalars already hold canonical 32-bit values. Widening to
+        // int32/uint32 changes the IR type but not those bits. Color the whole
+        // copy group together, checking every member's live range.
+        std::map<std::string, std::string> roots;
+        auto root = [&](std::string name) {
+            while (roots.count(name)) name = roots.at(name);
+            return name;
+        };
+        for (const auto& b : f.blocks) for (const auto& i : b.instructions)
+            if (i.opcode.find("cast<") == 0 && i.opcode != "cast<float32>" && supported(i.type) &&
+                !floatType(i.type) && width(i.type) == 4 && i.operands.size() == 1 &&
+                definitions.count(i.operands[0]) && definitions.at(i.operands[0])->opcode != "alloca" &&
+                !floatType(definitions.at(i.operands[0])->type) && !elided.count(i.operands[0]) &&
+                !addresses.count(i.operands[0]) && !immediateValues.count(i.operands[0]) &&
+                !unsafeAcrossCall.count(i.result) && !unsafeAcrossCall.count(i.operands[0])) roots[i.result] = root(i.operands[0]);
+        std::map<std::string, std::set<std::string>> groups;
+        for (const auto& [name, definition] : definitions) { (void)definition; groups[root(name)].insert(name); }
         auto available = [&](const std::string& value, const std::string& reg) {
-            for (const auto& neighbor : liveness.interference[value]) {
+            auto members = groups[root(value)]; members.insert(value);
+            for (const auto& member : members) for (const auto& neighbor : liveness.interference[member]) {
+                if (root(neighbor) == root(value)) continue;
                 auto found = allocatedRegisters.find(neighbor);
                 if (found != allocatedRegisters.end() && found->second == reg) return false;
             }
             return true;
         };
+        auto color = [&](const std::string& value, const std::string& reg) {
+            allocatedRegisters[value] = reg;
+            for (const auto& member : groups[root(value)]) { allocatedRegisters[member] = reg; registerResults.erase(member); }
+        };
         for (const auto& [score, name] : candidates) {
             (void)score;
             if (allocatedRegisters.count(name)) continue;
-            for (const auto& reg : registers) if (available(name, reg)) {
-                allocatedRegisters[name] = reg; break;
+            auto choices = registers;
+            bool capture = definitions.count(root(name)) && definitions.at(root(name))->opcode == "asm_read";
+            if (!capture) for (const auto& [pointer, address] : addresses) {
+                (void)pointer;
+                if (address.base == name && !address.index.empty()) { choices.insert(choices.begin(), "si"); break; }
+            }
+            for (const auto& reg : choices) if (available(name, reg)) {
+                color(name, reg); break;
             }
         }
         // Coalesce or recolor phi inputs after coloring, using the same
@@ -770,7 +840,10 @@ struct Lowering {
                 if (found == definitions.end() || found->second->opcode == "alloca" ||
                     found->second->type.str(false) != i.type.str(false) || flagResults.count(name) || addresses.count(name) ||
                     immediateValues.count(name) || unsafeAcrossCall.count(name) || elided.count(name) || !available(name, color->second)) continue;
-                allocatedRegisters[name] = color->second; registerResults.erase(name);
+                // Copy groups must remain one color when joining a phi.
+                auto reg = color->second;
+                allocatedRegisters[name] = reg;
+                for (const auto& member : groups[root(name)]) { allocatedRegisters[member] = reg; registerResults.erase(member); }
             }
         }
     }
@@ -779,7 +852,7 @@ struct Lowering {
         if (c.optimization != OptimizationLevel::O1 || f.mode != FunctionMode::Normal) return;
         for (const auto& b : f.blocks) for (const auto& i : b.instructions)
             if (i.opcode == "asm" || i.opcode == "asm_exit") return;
-        IRLiveness liveness(f);
+        auto& liveness = *allocationLiveness;
         for (const auto& b : f.blocks) for (const auto& phi : b.instructions) {
             if (phi.opcode != "phi" || !supported(phi.type) || aggregate(phi.type) || allocatedRegisters.count(phi.result)) continue;
             std::set<std::string> group {phi.result};
@@ -830,6 +903,7 @@ struct Lowering {
         }
     }
     void prepareOperands(const IRFunction& f) {
+        forwardedBases.clear();
         uses.clear(); definitions.clear(); addresses.clear(); selectedValues.clear(); immediateValues.clear(); parameterStores.clear();
         aggregateSources.clear();
         for (const auto& b : f.blocks) for (const auto& ins : b.instructions) {
@@ -871,7 +945,7 @@ struct Lowering {
                 ins.result.empty() || uses[ins.result] != 1 || ins.type.kind != Type::Kind::Pointer) continue;
             if (!((next.opcode == "load" && next.operands.size() == 1 && next.operands[0] == ins.result) ||
                   (next.opcode == "store" && next.operands.size() == 2 && next.operands[1] == ins.result))) continue;
-            if (ins.location.sourceFile != next.location.sourceFile || ins.location.row != next.location.row) continue;
+            if (c.optimization != OptimizationLevel::O1 && (ins.location.sourceFile != next.location.sourceFile || ins.location.row != next.location.row)) continue;
             Address plan; plan.base = ins.operands[0];
             if (ins.opcode == "element_addr") {
                 if (ins.operands.size() != 3) continue;
@@ -886,7 +960,80 @@ struct Lowering {
             else continue;
             addresses.emplace(ins.result, std::move(plan));
         }
+        if (c.optimization == OptimizationLevel::O1) {
+            std::map<std::string, std::pair<size_t, size_t>> positions;
+            for (size_t b = 0; b < f.blocks.size(); ++b) for (size_t k = 0; k < f.blocks[b].instructions.size(); ++k)
+                positions[f.blocks[b].instructions[k].result] = {b, k};
+            // Fold SSA address trees into one native base/index/displacement.
+            // Only remove single-use nodes; every memory read/write remains at
+            // its original execution point, including device accesses.
+            for (size_t bi = 0; bi < f.blocks.size(); ++bi) for (size_t ui = 0; ui < f.blocks[bi].instructions.size(); ++ui) {
+                const auto& use = f.blocks[bi].instructions[ui];
+                if (use.opcode != "load" && use.opcode != "store") continue;
+                auto pointer = use.operands[use.opcode == "load" ? 0 : 1];
+                Address plan; plan.base = pointer; std::vector<std::string> folded, indices; size_t cursor = ui;
+                for (unsigned depth = 0; depth < 16; ++depth) {
+                    auto found = definitions.find(plan.base);
+                    if (found == definitions.end() || uses[plan.base] != 1) break;
+                    auto position = positions.at(plan.base);
+                    // Folding moves SSA operand uses to the memory instruction.
+                    // Require a contiguous selection window so register/spill
+                    // liveness cannot end an input's lifetime before that use.
+                    if (position.first != bi || position.second + 1 != cursor) break;
+                    const auto& ins = *found->second;
+                    if (ins.opcode != "field_addr" && ins.opcode != "element_addr") break;
+                    auto offset = select(ins.operands[1]); uint32_t scale = 1;
+                    if (ins.opcode == "element_addr") {
+                        auto s = select(ins.operands[2]); if (s.kind != Operand::Kind::Immediate) break;
+                        scale = uint32_t(std::stoull(s.text.literal()));
+                        if (scale != 1 && scale != 2 && scale != 4) break;
+                    }
+                    if (offset.kind == Operand::Kind::Immediate) plan.offset += uint32_t(std::stoull(offset.text.literal())) * scale;
+                    else if (ins.opcode == "element_addr" && plan.index.empty()) { plan.index = ins.operands[1]; plan.scale = scale; }
+                    else break;
+                    folded.push_back(plan.base); plan.base = ins.operands[0]; cursor = position.second;
+                }
+                if (folded.empty()) continue;
+                if (!plan.index.empty()) {
+                    auto d = definitions.find(plan.index);
+                    if (d != definitions.end() && uses[plan.index] == 1 && positions.at(plan.index).first == bi && positions.at(plan.index).second + 1 == cursor) {
+                        const auto& ins = *d->second;
+                        if (ins.type.kind == Type::Kind::Value && (ins.type.name == "int32" || ins.type.name == "uint32") && ins.operands.size() == 2 &&
+                            (ins.opcode == "binary.+" || ins.opcode == "add" || ins.opcode == "binary.-" || ins.opcode == "sub")) {
+                            auto constant = select(ins.operands[1]);
+                            if (constant.kind == Operand::Kind::Immediate) {
+                                auto n = uint32_t(std::stoull(constant.text.literal()));
+                                if (ins.opcode == "binary.-" || ins.opcode == "sub") n = 0u - n;
+                                plan.offset += n * plan.scale; indices.push_back(plan.index); plan.index = ins.operands[0];
+                            }
+                        }
+                    }
+                }
+                addresses[pointer] = plan;
+                for (const auto& name : folded) if (name != pointer) selectedInstructions.insert(positions.at(name));
+                for (const auto& name : indices) selectedInstructions.insert(positions.at(name));
+            }
+        }
         prepareCalls(f);
+        if (c.optimization == OptimizationLevel::O1) for (size_t bi = 0; bi < f.blocks.size(); ++bi) {
+            const auto& instructions = f.blocks[bi].instructions;
+            for (size_t ui = 0; ui < instructions.size(); ++ui) {
+                const auto& use = instructions[ui];
+                if (use.opcode != "load" && use.opcode != "store") continue;
+                auto address = addresses.find(use.operands[use.opcode == "load" ? 0 : 1]);
+                if (address == addresses.end()) continue;
+                auto base = definitions.find(address->second.base);
+                if (base == definitions.end() || base->second->opcode != "load" ||
+                    base->second->type.kind != Type::Kind::Pointer || uses[base->first] != 1) continue;
+                const auto& load = *base->second;
+                if (load.operands[0][0] != '@' && !fixedLoad(load)) continue;
+                for (size_t k = 0; k < ui; ++k) if (&instructions[k] == &load) {
+                    bool safe = true;
+                    for (size_t n = k + 1; n < ui; ++n) if (!irPure(instructions[n])) safe = false;
+                    if (safe) { forwardedBases[base->first] = &load; selectedInstructions.insert({bi, k}); }
+                }
+            }
+        }
         if (c.optimization == OptimizationLevel::O1) for (size_t b = 0; b < f.blocks.size(); ++b) {
             const auto& instructions = f.blocks[b].instructions;
             for (size_t k = 0; k + 1 < instructions.size(); ++k) {
@@ -996,12 +1143,25 @@ struct Lowering {
             for (const auto& reg : ScratchRegisters::order) scratch.write(reg);
             const auto region = prefix + "_I" + std::to_string(auxiliary++) + "_";
             inlineAssembly(ins.assembly, region, true);
+        } else if (op == "asm_read") {
+            // Capture sources A/B/C/SI/DI cannot overlap persistent EEX/EFX/EDX.
+            // A spill writes its dword slot directly, without a scratch clobber.
+            if (!uses[ins.result]) return;
+            bool sign = (ins.type.name == "int8" || ins.type.name == "int16") &&
+                operand(1) == std::to_string(width(ins.type));
+            line(std::string(sign ? "movsx " : "mov ") + objectMemory(ins.result) + ", " + operand(0));
         } else if (op == "load") {
             if (aggregate(ins.type)) { copyValue(ins.result, operand(0), c.sizeOf(ins.type, ins.location), true); return; }
             requireWord(ins.type);
             auto source = memory(operand(0), ins.type);
-            accumulator();
             bool signedNarrow = ins.type.kind == Type::Kind::Value && (ins.type.name == "int8" || ins.type.name == "int16");
+            auto destination = allocatedRegisters.find(ins.result);
+            if (c.optimization == OptimizationLevel::O1 && destination != allocatedRegisters.end() && ins.type.name != "bool") {
+                scratch.write(destination->second);
+                line(std::string(signedNarrow ? "movsx " : "mov ") + destination->second + ", " + source);
+                return;
+            }
+            accumulator();
             line(std::string(signedNarrow ? "movsx" : "mov") + " eax, " + source);
             if (ins.type.name == "bool" && uses[ins.result]) {
                 line("cmp eax, 0"); conditionValue(ins, {"jne"});
@@ -1022,6 +1182,13 @@ struct Lowering {
             } else if (source.kind == Operand::Kind::Address && operand(0)[0] == '@' && width(ins.type) == 4) {
                 auto destination = memory(operand(1), ins.type);
                 line("la " + destination + ", " + source.text);
+            } else if (c.optimization == OptimizationLevel::O1 && width(ins.type) == 4 && source.kind == Operand::Kind::Register) {
+                // Keep a register-resident value in its register instead of
+                // routing every store through EAX. Reserve cached EAX before
+                // selecting a dynamic destination address.
+                scratch.write(source.text.literal());
+                auto destination = memory(operand(1), ins.type);
+                line("mov " + destination + ", " + source.text);
             } else {
                 value(operand(0), "eax");
                 // Truncation is performed by the byte/word store; bool needs a full-width truth test.
@@ -1041,8 +1208,14 @@ struct Lowering {
                 requireWord(ins.type); value(operand(0), "eax");
                 if (ins.type.name != "bool" || !canonicalBoolean(operand(0))) normalize(ins.type);
             }
-            line("jmp " + prefix + "_return");
+            if (c.optimization != OptimizationLevel::O1 || bi + 1 != blockCount || !phiEdges.empty()) line("jmp " + prefix + "_return");
         } else if (op == "br") {
+            if (c.optimization == OptimizationLevel::O1) {
+                auto edge = phiEdges.find({bi, operand(0)});
+                if (edge != phiEdges.end()) {
+                    emitPhiCopies(edge->second); phiEdges.erase(edge);
+                }
+            }
             auto target = branchTarget(bi, operand(0));
             auto next = prefix + "_B" + std::to_string(bi + 1);
             if (c.optimization != OptimizationLevel::O1 || target != next) line("jmp " + target);
@@ -1053,8 +1226,23 @@ struct Lowering {
             if (found == conditions.end()) compare(operand(0), "0");
             else condition = found->second;
             const auto yes = branchTarget(bi, operand(1)), no = branchTarget(bi, operand(2));
-            if (condition.unordered) line("jp " + (*condition.unordered ? yes : no));
-            line(condition.jump + " " + yes); line("jmp " + no);
+            const auto next = prefix + "_B" + std::to_string(bi + 1);
+            auto entering = phiEdges.find({bi, operand(1)});
+            if (c.optimization == OptimizationLevel::O1 && !condition.unordered && entering != phiEdges.end() &&
+                block(entering->second.target) == next) {
+                line(inverted(condition).jump + " " + no);
+                emitPhiCopies(entering->second); phiEdges.erase(entering);
+                return;
+            }
+            if (c.optimization == OptimizationLevel::O1 && yes == next) {
+                auto inverse = inverted(condition);
+                if (inverse.unordered) line("jp " + (*inverse.unordered ? no : yes));
+                line(inverse.jump + " " + no);
+            } else {
+                if (condition.unordered) line("jp " + (*condition.unordered ? yes : no));
+                line(condition.jump + " " + yes);
+                if (c.optimization != OptimizationLevel::O1 || no != next) line("jmp " + no);
+            }
         } else if (op == "switch") {
             requireWord(ins.type); value(operand(0), "eax");
             if (ins.operands.size() % 2) fail("malformed switch IR");
@@ -1165,6 +1353,15 @@ struct Lowering {
                 else line(machine->second + " " + destination + ", " + source.text);
                 return;
             }
+            auto destination = allocatedRegisters.find(ins.result);
+            if (c.optimization == OptimizationLevel::O1 && destination != allocatedRegisters.end() && width(ins.type) == 4 &&
+                operation != "/" && operation != "%" &&
+                (storageIdentity(ins.result) != storageIdentity(operand(1)) || operand(0) == operand(1))) {
+                value(operand(0), destination->second); auto source = read(operand(1));
+                if ((operation == "+" || operation == "-") && operand(1) == "1") line(std::string(operation == "+" ? "inc " : "dec ") + destination->second);
+                else line(machine->second + " " + destination->second + ", " + source);
+                return;
+            }
             value(operand(0), "eax"); auto source = read(operand(1));
             line(machine->second + " eax, " + source); save(ins);
         } else if (op.find("compare.") == 0) {
@@ -1172,6 +1369,9 @@ struct Lowering {
         } else if (op.find("truth<") == 0 || op.find("logical_not<") == 0) {
             auto type = op.substr(op.find('<') + 1); type.pop_back();
             truthValue(ins, type, op.find("truth<") == 0);
+        } else if (op == "bitcast") {
+            // Reinterpret a primitive's bits without numeric conversion or FP effects.
+            requireWord(ins.type); value(operand(0), "eax"); save(ins);
         } else if (op.find("cast<") == 0) {
             requireWord(ins.type);
             auto type = op.substr(5, op.size() - 6);
@@ -1185,6 +1385,11 @@ struct Lowering {
                 Type integerType; integerType.name = type;
                 if (!(sourceFloat ? c.integer(ins.type) : c.integer(integerType)))
                     fail("floating-point casts require numeric types; cast through an integer to convert an address");
+            }
+            if (c.optimization == OptimizationLevel::O1 && !sourceFloat && !targetFloat && width(ins.type) == 4) {
+                if (storageIdentity(ins.result) == storageIdentity(operand(0))) return;
+                auto destination = allocatedRegisters.find(ins.result);
+                if (destination != allocatedRegisters.end()) { value(operand(0), destination->second); return; }
             }
             auto source = select(operand(0));
             if (!sourceFloat && !targetFloat && width(ins.type) == 4 && source.kind == Operand::Kind::Address &&
@@ -1270,7 +1475,7 @@ struct Lowering {
             line("defb 254"); // Reserved opcode: the CPU raises invalid-operation exception 0x01.
         } else fail("assembly lowering does not yet support IR opcode '" + op + "'");
     }
-    void planFunction(const IRFunction& f) {
+    void buildFunctionPlan(const IRFunction& f, size_t registerCount) {
         allocatedRegisters.clear();
         coalescedSlots.clear();
         location = f.location;
@@ -1281,11 +1486,11 @@ struct Lowering {
         prefix = "TKY_F" + std::to_string(size_t(&f - c.ir.functions.data()));
         lastFile.clear(); lastLine = 0; occurrences.clear(); auxiliary = 0; blocks.clear();
         preparePhi(f); prepareOperands(f);
-        allocateRegisters(f);
+        allocateRegisters(f, registerCount);
         coalescePhiSlots(f);
         scratch.beginFunction();
         for (const auto& [value, reg] : allocatedRegisters) { (void)value; scratch.reserve(reg); }
-        planning = &plans.emplace(f.name, FunctionAssemblyPlan{}).first->second;
+        planning = &(plans[f.name] = FunctionAssemblyPlan{});
         for (const auto& p : frame->parameters) {
             auto reg = allocatedRegisters.find(p.name);
             if (reg == allocatedRegisters.end()) continue;
@@ -1323,12 +1528,82 @@ struct Lowering {
         }
         planning = nullptr;
     }
+    std::pair<uint64_t, uint64_t> allocationCost(const IRFunction& f) const {
+        const auto& plan = plans.at(f.name);
+        std::map<std::string, size_t> labelWeights;
+        for (size_t b = 0; b < f.blocks.size(); ++b) labelWeights[block(f.blocks[b].label)] = allocationWeights[b];
+        for (const auto& [edge, copies] : phiEdges) labelWeights[copies.label] = allocationWeights[edge.first];
+        uint64_t work = 0, bytes = 0; size_t weight = 1;
+        for (const auto& entry : plan.body) {
+            if (entry.label) { auto found = labelWeights.find(entry.text.literal()); if (found != labelWeights.end()) weight = found->second; continue; }
+            auto size = entry.text.encodedSizeEstimate();
+            if (size) { work += weight; bytes += size; }
+        }
+        // Price the actual scratch/persistent save set, not one charge per SSA
+        // value. Phi edge moves (including cycle scratch) are already in body.
+        size_t saves = 0; for (const auto& reg : plan.modifiedRegisters) saves += reg != "eax";
+        bool compact = true;
+        for (const auto& b : f.blocks) for (const auto& i : b.instructions)
+            if (i.opcode == "asm" || i.opcode == "asm_exit" || i.opcode == "call" || i.opcode == "call_raw") compact = false;
+        if (saves > 3) {
+            // pshall, saved SP, segment writebacks, safe SP reset and popall.
+            // Non-void returns also replace the saved EAX with the result.
+            bool result = !voidType(f.returnType);
+            work += (compact ? 2 : 7) + (result ? 1 : 0); bytes += (compact ? 2 : 37) + (result ? 8 : 0);
+        } else { work += 2 * saves + 1; bytes += 11 * saves + 3; }
+        bool allocation = false;
+        auto incoming = [&](const std::string& name) {
+            return std::any_of(frame->parameters.begin(), frame->parameters.end(), [&](const FrameArgument& p) { return p.name == name || p.localCopy == name; });
+        };
+        // Finalized frames omit the other alternatives' spills. Determine
+        // storage from IR and this plan, never from a previous run's slot set.
+        for (const auto& name : plan.frameObjects) if (!incoming(name)) allocation = true;
+        for (const auto& b : f.blocks) for (const auto& i : b.instructions)
+            if (i.opcode == "alloca" && !incoming(i.result)) allocation = true;
+        if (allocation) {
+            ++work; bytes += 7;
+            if (saves > 3 && compact) { ++work; bytes += 7; }
+        }
+        // One weighted instruction is priced like an eight-byte frame-memory
+        // instruction. This balances size and work rather than growing code
+        // substantially to save a single cold-path instruction.
+        return {work * 8 + bytes, work};
+    }
+    void planFunction(const IRFunction& f) {
+        bool eligible = c.optimization == OptimizationLevel::O1 && f.mode == FunctionMode::Normal;
+        for (const auto& b : f.blocks) for (const auto& i : b.instructions)
+            if (i.opcode == "asm" || i.opcode == "asm_exit") eligible = false;
+        allocationWeights = eligible ? loopWeights(f) : std::vector<size_t>(f.blocks.size(), 1);
+        allocationLiveness.reset();
+        if (c.optimization == OptimizationLevel::O1 && f.mode == FunctionMode::Normal) allocationLiveness.emplace(f);
+        integerRanges.reset(); blockCount = f.blocks.size();
+        if (c.optimization == OptimizationLevel::O1) integerRanges.emplace(f);
+        buildFunctionPlan(f, 3);
+        size_t instructions = 0; for (const auto& b : f.blocks) instructions += b.instructions.size();
+        // Keep planning cost bounded for large routines (notably BIOS printf).
+        // Small/medium functions are where preservation overhead is decisive;
+        // large functions retain the existing weighted greedy allocation.
+        if (!eligible || instructions > 256 || f.blocks.size() > 64 || allocatedRegisters.empty() || c.errors.hasFailed()) return;
+        auto best = plans.at(f.name); auto cost = allocationCost(f);
+        // Four bounded alternatives include the spill-only baseline. Compare
+        // selected instructions, parameter entry copies, edge copies and saves.
+        // Balance estimated executed instructions and encoded bytes, breaking
+        // ties toward less work. This is a cost model, not execution profiling.
+        for (size_t count = 3; count-- > 0;) {
+            buildFunctionPlan(f, count);
+            if (c.errors.hasFailed()) return;
+            auto candidate = allocationCost(f);
+            if (candidate < cost) { best = plans.at(f.name); cost = candidate; }
+        }
+        plans[f.name] = std::move(best);
+    }
     void emitFunction(const IRFunction& f) {
         frame = &c.frames.at(f.name);
         label(named(f.name));
         if (f.mode != FunctionMode::Freestanding) {
             line("; generated prologue"); line("push bp"); line("mov bp, sp");
-            for (const auto& reg : frame->savedRegisters) line("push " + reg.name);
+            if (frame->bulkRegisterSave) { line("pshall"); if (!frame->compactBulkSave) line("push sp"); }
+            else for (const auto& reg : frame->savedRegisters) line("push " + reg.name);
             if (frame->allocationBytes) line("sub sp, " + std::to_string(frame->allocationBytes));
         }
         for (const auto& entry : plans.at(f.name).body)
@@ -1338,9 +1613,26 @@ struct Lowering {
         line("; generated epilogue");
         // Keep live saved registers above SP until they have all been restored.
         // Resetting SP to BP first lets an interrupt overwrite those save slots.
-        for (auto it = frame->savedRegisters.rbegin(); it != frame->savedRegisters.rend(); ++it)
-            line("mov " + it->name + ", dword[bp - " + std::to_string(-it->offset) + "]");
-        line("mov sp, bp");
+        if (frame->bulkRegisterSave) {
+            if (frame->result.kind != ReturnKind::Void) line("mov " + memoryAt(FrameLayout::bulkEAX) + ", eax");
+            if (frame->compactBulkSave) {
+                // Compiler-only leaves balance all stack operations and cannot
+                // change segments. Raise SP only to the live block's bottom.
+                if (frame->allocationBytes) line("add sp, " + std::to_string(frame->allocationBytes));
+            } else {
+            // Bulk instructions also include CS/DS/SS. Keep their current
+            // values, matching the ordinary ABI's existing segment behavior.
+            line("mov " + memoryAt(FrameLayout::bulkCS) + ", cs"); line("mov " + memoryAt(FrameLayout::bulkDS) + ", ds");
+            // SP jumps directly to the bottom of the still-live save block.
+            // Interrupt pushes can only overwrite dead locals/saved-SP storage.
+            line("mov sp, " + memoryAt(FrameLayout::bulkSP)); line("mov " + memoryAt(FrameLayout::bulkSS) + ", ss");
+            }
+            line("popall");
+        } else {
+            for (auto it = frame->savedRegisters.rbegin(); it != frame->savedRegisters.rend(); ++it)
+                line("mov " + it->name + ", dword[bp - " + std::to_string(-it->offset) + "]");
+            line("mov sp, bp");
+        }
         line("pop bp"); line(f.mode == FunctionMode::Interrupt ? "iret" : "ret"); out << '\n';
     }
     std::string expression(const IRLayout& event) const {
@@ -1409,6 +1701,8 @@ struct Lowering {
         }
         if (c.errors.hasFailed()) return;
         FrameLayoutOptions options; options.defaultWorkingRegisters.clear(); options.bindIncomingParameters = true;
+        options.useBulkRegisterSaves = c.optimization == OptimizationLevel::O1;
+        options.compactSafeBulkFrames = c.optimization == OptimizationLevel::O1;
         for (const auto& [name, plan] : plans) {
             options.usedWorkingRegisters[name] = plan.modifiedRegisters;
             options.materializedValues[name] = plan.frameObjects;

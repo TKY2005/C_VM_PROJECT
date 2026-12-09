@@ -1,0 +1,3368 @@
+[ADDRESS 0xf9c00000]
+
+#define BOOTLOADER_ADDR 0x2800
+
+#define FONT_WIDTH 8
+#define FONT_HEIGHT 16
+#define FB_ADDR 0xf9d10000
+#define DISP_WIDTH_PORT 0x23
+#define DISP_HEIGHT_PORT 0x24
+#define TIMER_INTERVAL_PORT 0x25
+#define KEYBOARD_DATA_PORT 0x60
+
+#define KB_BUFFER_SIZE 512
+#define BIOS_STRING_CAPACITY 512
+// The display controller exposes Raylib's low keycode byte, with distinct
+// modifier tokens so Shift/Control cannot collide with printable letters.
+#define KEY_ENTER 0x01
+#define KEY_BACKSPACE 0x03
+#define KEY_RIGHT 0x06
+#define KEY_LEFT 0x07
+#define KEY_DOWN 0x08
+#define KEY_UP 0x09
+#define KEY_SHIFT 0x80
+#define KEY_CAPS 0x81
+#define KEY_CONTROL 0x82
+
+#define COLOR_WHITE	0xffffffff
+#define COLOR_RED 	0xff0000ff
+#define COLOR_GREEN 0x00ff00ff
+#define COLOR_BLUE	0x0000ffff
+#define COLOR_BLACK	0x00000000
+
+#define IC_CMD_PORT 0x20
+#define IC_DATA_PORT 0x21
+
+#define MUTABLE_DATA_BASE 0x00
+#define NULL 0x00
+
+#define DISK_INTERRUPT_PORT                 0x30
+#define DISK_DATA_PORT                      0x31
+#define DISK_LBA_PORT                       0x32
+#define DISK_OPER_PORT                      0x33
+#define DISK_STATUS_PORT                    0x34
+#define DISK_ACTIVE_PORT                    0x35
+
+#define DC_STATUS_IDLE                      0x01
+#define DC_STATUS_BUSY                      0x02
+#define DC_STATUS_INACTIVE                  0x03
+
+#define DISK_OPER_READ                      0x01
+#define DISK_OPER_WRITE                     0x02
+#define DISK_INTERRUPT_DATA_READY           0x01
+#define DISK_INTERRUPT_WRITE_READY          0x02
+#define DISK_INTERRUPT_OPERATION_COMPLETE   0x03
+#define DISK_INTERRUPT_OPERATION_FAILED     0x04
+#define DISK_INTERRUPT_OPERATION_UNKNOWN    0x05
+#define DISK_INTERRUPT_READ_PARTIAL         0x06
+#define DISK_INTERRUPT_WRITE_PARTIAL        0x07
+
+#define BIOS_DISK_BLOCKING                  0
+#define BIOS_DISK_NONBLOCKING               1
+#define BIOS_DISK_OK                        0
+#define BIOS_DISK_FAILED                    1
+#define BIOS_DISK_BUSY                      2
+#define BIOS_DISK_INVALID                   3
+
+__asm {
+	cli
+	mov	bp, stack_bound_addr
+	mov	sp, bp
+	add	sp, stack_len
+}
+
+void bios_entry() {
+    uint32 t = 0;
+	__asm {
+		livt	&interruptv_table
+		push	eax
+		mov	    al, IC_CMD_PORT
+		outp	al, 3
+        inp     t, TIMER_INTERVAL_PORT
+        mov     al, 0x22
+        outp    al, 0
+		pop	eax
+	}
+    *timer_interval = t;
+    *timer_ticks = 0;
+    *cursorX = 0;
+    *cursorY = 0;
+    *kb_read = 0;
+    *kb_write = 0;
+    *disk_buffer_ptr = NULL;
+    *disk_buffer_index = 0;
+    *disk_transfer_words = 0;
+    *disk_command = 0;
+    *disk_result = BIOS_DISK_OK;
+    *disk_active = 0;
+	__asm {
+		pshall
+	}
+	bios_reg* regs;
+	__asm {
+		mov	regs, sp
+	}
+	scrdim(regs);
+	*width = regs.eax & 0x0000ffff;
+	*height = regs.ebx & 0x0000ffff;
+
+	__asm {
+		popall
+		sli
+	}
+	bprintln("==========T.K.Y BIOS V4.0==========", COLOR_GREEN, COLOR_BLACK);
+
+    if (disk_read(0, 1, 0, BOOTLOADER_ADDR) != 0) {
+        bprintln("COULDN'T LOAD THE BOOTLOADER.", COLOR_RED, COLOR_BLACK);
+        bios_finish();
+    }
+    
+	bootloader();
+	bios_finish();
+	return;
+}
+
+int bios_finish() {
+	bprintln("BIOS FINISH POINT!", COLOR_WHITE, COLOR_BLACK);
+	__asm {
+		dbg
+		ext
+	}
+	return 0;
+}
+
+[SECTION "BIOS_HELPERS"]
+
+__freestanding int disk_read(uint8 did, uint16 sector_count, uint32 LBA, uint8* dest) {
+    __asm {
+        push bp
+        mov bp, sp
+        sub sp, __frame_bytes
+    }
+    
+    uint32 oper = sector_count[:] @ did[:] @ DISK_OPER_READ[0 : 7];
+    int result;
+    __asm {
+        mov si, dest
+        mov edx, LBA
+        mov eex, oper
+        mov ah, 0
+        mov al, 0
+        int 0x2
+        mov result, edx
+    }
+
+    __asm {
+        mov eax, edx
+        mov sp, bp
+        pop bp
+        ret
+    }
+}
+
+__freestanding uint32 io_read(uint8 port) {
+    __asm {
+        push bp
+        mov bp, sp
+        sub sp, __frame_bytes
+
+        mov al, port
+        inp eax, al
+
+        mov sp, bp
+        pop bp
+        ret
+    }
+}
+
+__freestanding void io_write(uint8 port, uint32 data) {
+    __asm {
+        push bp
+        mov bp, sp
+        sub sp, __frame_bytes
+
+        push eax
+        xor eax, eax
+        mov al, port
+        outp eax, data
+        pop eax
+
+        mov sp, bp
+        pop bp
+        ret
+    }
+}
+
+void disable_wakeup_vectors(uint8* vectors, uint8 len) {
+    __asm {
+        pshall
+    }
+    if (vectors == NULL) {
+        __asm {
+            mov al, IC_CMD_PORT
+            outp al, 9
+            popall
+        }
+        return;
+    }
+
+    uint8 vector;
+    for(int i = 0; i < len; i++) {
+        vector = vectors[i];
+        __asm {
+            mov al, IC_DATA_PORT
+            outp al, vector
+
+            mov al, IC_CMD_PORT
+            outp al, 10
+        }
+    }
+    __asm {
+        popall
+    }
+    return;
+}
+
+void enable_wakeup_vectors(uint8* vectors, uint8 len) {
+    __asm {
+        pshall
+    }
+    if (vectors == NULL) {
+        __asm {
+            mov al, IC_CMD_PORT
+            outp al, 11
+            popall
+        }
+        return;
+    }
+
+    uint8 vector;
+    for(int i = 0; i < len; i++) {
+        vector = vectors[i];
+        __asm {
+            mov al, IC_DATA_PORT
+            outp al, vector
+
+            mov al, IC_CMD_PORT
+            outp al, 12
+        }
+    }
+
+    __asm {
+        popall
+    }
+    return;
+}
+
+void setpix(uint32 x, uint32 y, uint32 color) {
+	fb[( y * (*width) ) + x] = color;
+}
+
+void drawchar(const char c, uint32 x, uint32 y, uint32 foreground, uint32 background) {
+
+	const uint8* glyph = font_ascii_map[c];
+    if (!glyph) glyph = FONT_PLACEHOLDER;
+
+	int xcord, ycord;
+	for(int r = 0; r < FONT_HEIGHT; r++) {
+		uint8 bits = glyph[r];
+		for(int c = 0; c < FONT_WIDTH; c++) {
+
+			xcord = x + c;
+			ycord = y + r;
+			int pixel_val = bits & 0x80;
+
+			if (pixel_val) setpix(xcord, ycord, foreground);
+			else setpix(xcord, ycord, background);
+            bits = bits << 1;
+		}
+	}
+}
+
+void check_wraparound() {
+	int maxwidth = (*width) / FONT_WIDTH;
+	int maxheight = (*height) / FONT_HEIGHT;
+
+	if (*cursorX / FONT_WIDTH >= maxwidth) *cursorY += FONT_HEIGHT;
+	if (*cursorY / FONT_HEIGHT >= maxheight) {
+		*cursorX = 0;
+		*cursorY = 0;
+	}
+}
+
+void linefeed() {
+    *cursorY += FONT_HEIGHT;
+    check_wraparound();
+}
+
+void crreturn() {
+    *cursorX = 0;
+}
+
+void crlf() {
+    *cursorX = 0;
+    *cursorY += FONT_HEIGHT;
+    check_wraparound();
+}
+
+uint32 bstoui(const char* s, int base) {
+	
+	uint32 result = 0;
+	for(int i = 0; i < strlen(s); i++) {
+		result = result * base + char_to_int(s[i], base);
+	}
+	return result;
+}
+
+int32 bstoi(const char* s, int base) {
+	int modifier = 1;
+	int index = 0;
+	if (s[0] == '-'){
+		modifier = -1;
+		index = 1;
+	}
+
+	int32 result = 0;
+	for(index < strlen(s); index++) {
+		result = result * base + char_to_int(s[index], base);
+	}
+	return result * modifier;
+}
+
+void bitoa(uint32 num, int base, char* result) {
+
+	if (num == 0) {
+		result[0] = '0';
+		result[1] = '\0';
+		return;
+	}
+	uint32 start = 0;
+	uint32 end = 0;
+	
+	uint32 digit;
+	while (num != 0) {
+		digit = num % base;
+		char c;
+		if (digit >= 10) {
+			c = digit + 87;
+		}
+		else c = digit + '0';
+		result[end++] = c;
+		num /= base;
+	}
+	result[end--] = '\0';
+	// reverse the string
+	char temp;
+	while (end > start) {
+		temp = result[start];
+		result[start++] = result[end];
+		result[end--] = temp;
+	}
+	return;
+}
+
+int char_to_int(char c, int base) {
+	if (c >= '0' && c <= '9') return c - '0';
+	else if (base == 16) {
+		if (c >= 'A' && c <= 'F') return c - 55;
+		else if (c >= 'a' && c <= 'f') return c - 87;
+		else return -1;
+	}
+	else return -1;
+}
+
+int strlen(const char* s) {
+	int len = 0;
+	for(int i = 0; s[i]; i++, len++) ;
+	return len;
+}
+
+void bprint_str(const char* str, uint32 x, uint32 y, uint32 foreground, uint32 background) {
+	
+	for(int i = 0; str[i]; i++){
+		drawchar(str[i], x + (i * FONT_WIDTH), y, foreground, background);
+		check_wraparound();
+	}
+}
+
+void bprint(const char* str, uint32 foreground, uint32 background) {
+    for(int i = 0; str[i]; i++) {
+        drawchar(str[i], *cursorX, *cursorY, foreground, background);
+        *cursorX += FONT_WIDTH;
+        check_wraparound();
+    }
+}
+
+void bprintln(const char* str, uint32 foreground, uint32 background) {
+	bprint_str(str, *cursorX, *cursorY, foreground, background);
+	*cursorY += FONT_HEIGHT;
+	check_wraparound();
+}
+
+[SECTION "BIOS_INTERRUPTS"]
+
+struct bios_reg {
+	uint32 ss, ds, cs, di, si, efx, eex, edx, ecx, ebx, eax;
+}
+
+// ---------- BIOS EXCEPTION HANDLERS ---------- //
+
+__interrupt void BIOS_EXCEPTIONS() {
+	__asm {
+		pshall
+	}
+	bios_reg* regs;
+	uint8 code;
+	__asm {
+		mov	regs, sp
+		excep	ah
+		mov	code, ah
+	}
+	excep_table[code]();
+
+	__asm {
+		popall
+	}
+	return;
+}
+
+__freestanding void exp_divzero() {
+	__asm {
+		push	bp
+		mov	sp, bp
+		sub	sp, __frame_bytes
+	}	
+	bprintln("Division by zero", COLOR_RED, COLOR_BLACK);
+	__asm {
+		mov	sp, bp
+		pop	bp
+		ret
+	}
+}
+
+// If an invalid opcode is encountered, there's a chance it's because of a stack corruption or misalignment.
+// So, the function resets the stack and terminates the program.
+__freestanding void exp_invop() {
+	__asm {
+		mov	bp, stack_bound_addr
+		mov	sp, bp
+		add	sp, stack_len
+
+		push	bp
+		mov	bp, sp
+		sub	sp, __frame_bytes
+	}
+
+	uint32 fault_addr;
+	uint8 opcode;
+	__asm {
+		pcreq fault_addr
+		excep opcode
+	}
+
+    char[33] nums;
+	bprintln("Invalid opcode, stopping the program. ", COLOR_RED, COLOR_BLACK);
+    
+    bitoa(fault_addr, 16, nums);
+    bprint("Fault address: ", COLOR_RED, COLOR_BLACK);
+    bprint(nums, COLOR_RED, COLOR_BLACK);
+    bitoa(opcode, 16, nums);
+    bprint(", opcode: ", COLOR_RED, COLOR_BLACK);
+    bprint(nums, COLOR_RED, COLOR_BLACK);
+    crlf();
+
+	bios_finish();
+
+	__asm {
+		mov	sp, bp
+		pop	bp
+		ret
+	}
+}
+
+void*[] excep_table = {exp_divzero, exp_invop};
+
+// ---------- BIOS IO SERVICES ---------- //
+
+
+__interrupt void BIOS_IO() {
+	__asm {
+		pshall
+	}
+	bios_reg* regs;
+	uint8 code;
+	__asm {
+		mov	regs, sp
+		mov	code, ah
+	}
+
+	code = (regs.eax >> 8) & 0xff;
+	if (code < 5) io_table[code](regs);
+
+	__asm {
+		cli
+		popall
+	}
+	return;
+}
+
+// Single producer (BIOS_KEYBOARD), single consumer. Each owns one index,
+// so an interrupt cannot overwrite a consumer's index update.
+uint8 keyboard_read() {
+    __asm {
+        sli
+    }
+    // Poll with interrupts enabled: this CPU has no atomic enable-and-halt,
+    // so HLT here could miss a key delivered between the test and the halt.
+    while (*kb_read == *kb_write) ;
+    uint16 index = *kb_read;
+    uint8 code = kb_buffer[index];
+    *kb_read = (index + 1) % KB_BUFFER_SIZE;
+    return code;
+}
+
+// BIOS_IO AH=0: return one queued key in AH, preserving the other EAX bytes.
+void chrin(bios_reg* regs) {
+    uint8 code = keyboard_read();
+    regs.eax = (regs.eax & 0xffff00ff) | ((uint32) code << 8);
+}
+
+// Locate an input character relative to where this line started, wrapping at
+// the screen edges. This also lets editing move back across a wrapped row.
+void strin_cursor(uint32 startX, uint32 startY, uint32 index) {
+    if (*width < FONT_WIDTH || *height < FONT_HEIGHT) return;
+    uint32 row_width = (*width / FONT_WIDTH) * FONT_WIDTH;
+    uint32 screen_height = (*height / FONT_HEIGHT) * FONT_HEIGHT;
+    uint32 x = startX + index * FONT_WIDTH;
+    *cursorX = x % row_width;
+    *cursorY = (startY + (x / row_width) * FONT_HEIGHT) % screen_height;
+}
+
+// BIOS_IO AH=4: SI points to at least BIOS_STRING_CAPACITY writable bytes.
+// Read a fresh, NUL-terminated line; Enter is consumed, not stored. Left/right
+// move the insertion point. Up/down have no history in this single-line editor.
+// Echo at the current cursor using EDX/EEX foreground/background, as bios_print
+// does. A full line still accepts editing keys and Enter.
+// Letters default to lowercase. Shift affects the next printable character;
+// Caps toggles letter case (and inverts Shift). Control consumes the next key
+// as a command; Ctrl+C returns the partial line without storing the C.
+void strin(bios_reg* regs) {
+    char* buffer = regs.si;
+    uint32 length = 0;
+    uint32 cursor = 0;
+    uint32 startX = *cursorX;
+    uint32 startY = *cursorY;
+    char[2] echo = {0};
+    char[2] marker = {127, 0};
+    bool shift = 0;
+    bool caps = 0;
+    bool control = 0;
+    buffer[0] = '\0';
+
+    while (1) {
+        bprint(marker, regs.edx, regs.eex);
+        strin_cursor(startX, startY, cursor);
+        uint8 code = keyboard_read();
+        // Remove the temporary cursor before handling a key, including a
+        // modifier or cancellation, without erasing the character beneath it.
+        if (cursor < length) echo[0] = buffer[cursor];
+        else echo[0] = ' ';
+        bprint(echo, regs.edx, regs.eex);
+        strin_cursor(startX, startY, cursor);
+        bool modifier = 0;
+        bool command = 0;
+        bool finish = code == KEY_ENTER;
+        if (code == KEY_SHIFT) {
+            shift = 1;
+            modifier = 1;
+        }
+        else if (code == KEY_CAPS) {
+            caps = !caps;
+            modifier = 1;
+        }
+        else if (code == KEY_CONTROL) {
+            control = 1;
+            modifier = 1;
+        }
+        else if (control) {
+            control = 0;
+            shift = 0;
+            command = 1;
+            if (code == 'C' || code == 'c') finish = 1;
+        }
+        if (finish) {
+            crlf();
+            break;
+        }
+        uint32 previous_length = length;
+        uint32 redraw = cursor;
+        bool changed = 0;
+        if (modifier || command) {
+            // Modifier tokens and unimplemented control commands are not text.
+        }
+        else if (code == KEY_LEFT) {
+            if (cursor > 0) cursor--;
+        }
+        else if (code == KEY_RIGHT) {
+            if (cursor < length) cursor++;
+        }
+        else if (code == KEY_BACKSPACE) {
+            if (cursor > 0) {
+                for (uint32 i = cursor; i <= length; i++) {
+                    buffer[i - 1] = buffer[i];
+                }
+                cursor--;
+                length--;
+                redraw = cursor;
+                changed = 1;
+            }
+        }
+        else if (code >= 32 && code <= 126) {
+            if (code >= 'A' && code <= 'Z') code += 'a' - 'A';
+            if (code >= 'a' && code <= 'z' && caps != shift) code -= 'a' - 'A';
+            shift = 0;
+            if (length < BIOS_STRING_CAPACITY - 1) {
+                for (uint32 i = length + 1; i > cursor; i--) {
+                    buffer[i] = buffer[i - 1];
+                }
+                buffer[cursor++] = code;
+                length++;
+                changed = 1;
+            }
+        }
+        if (changed && *width >= FONT_WIDTH && *height >= FONT_HEIGHT) {
+            // Redraw the shifted suffix after insertion/deletion, then erase
+            // the old final character when backspace shortened the line.
+            for (uint32 i = redraw; i < length; i++) {
+                strin_cursor(startX, startY, i);
+                echo[0] = buffer[i];
+                bprint(echo, regs.edx, regs.eex);
+            }
+            if (length < previous_length) {
+                strin_cursor(startX, startY, length);
+                bprint(" ", regs.edx, regs.eex);
+            }
+        }
+        strin_cursor(startX, startY, cursor);
+    }
+}
+
+__freestanding void bios_print(bios_reg* regs) {
+	__asm {
+		push	bp
+		mov	bp, sp
+		sub	sp, __frame_bytes
+	}
+	char* s = regs.si;
+	uint32 fg = regs.edx;
+	uint32 bg = regs.eex;
+	bprint(s, fg, bg);
+
+	__asm {
+		mov	sp, bp
+		pop	bp
+		ret
+	}
+
+}
+
+__freestanding void bios_println(bios_reg* regs) {
+	__asm {
+		push	bp
+		mov	bp, sp
+		sub	sp, __frame_bytes
+	}
+	char* s = regs.si;
+	uint32 fg = regs.edx;
+	uint32 bg = regs.eex;
+	bprintln(s, fg, bg);
+	__asm {
+		mov	sp, bp
+		pop	bp
+		ret
+	}
+}
+
+__freestanding void scrdim(bios_reg* regs) {
+	__asm {
+		push	bp
+		mov	bp, sp
+		sub	sp, __frame_bytes
+	}
+	uint16 w;
+	uint16 h;
+
+	__asm {
+		inp	w, DISP_WIDTH_PORT
+		inp	h, DISP_HEIGHT_PORT
+	}
+	uint32 a = regs.eax;
+	uint32 b = regs.ebx;
+	a = (a & 0xffff0000) | w;
+	b = (b & 0xffff0000) | h;
+	regs.eax = a;
+	regs.ebx = b;
+
+	__asm {
+		mov	sp, bp
+		pop	bp
+		ret
+	}
+}
+
+void*[] io_table = {chrin, bios_print, bios_println, scrdim, strin};
+
+
+// ---------- BIOS DISK SERVICES ---------- //
+
+// INT 0x02 services (AH): 0=submit, 1=status, 2=wait, 3=active-disk count.
+// Submit: SI=RAM buffer, EDX=LBA, EEX=count[31:16]|disk[15:8]|operation[7:0].
+// AL=0 blocks until completion; AL=1 returns immediately. One request at a time;
+// an overlapping submit returns BUSY without changing the outstanding request.
+// Submit/status/wait return EDX=OK(0), FAILED(1), BUSY(2), INVALID(3), and
+// ECX=words transferred. Other saved registers, including EAX/SI/EEX, survive.
+// A non-blocking caller must keep interrupts enabled and its buffer alive until
+// status/wait reports completion. AH=3 returns the active-disk count in EDX.
+__interrupt void BIOS_DISK_SERVICES() {
+    __asm {
+        pshall
+    }
+    bios_reg* regs;
+    __asm {
+        mov regs, sp
+    }
+    uint8 service = (regs.eax >> 8) & 255;
+    if (service < 4) disk_table[service](regs);
+    else {
+        regs.edx = BIOS_DISK_INVALID;
+        regs.ecx = 0;
+    }
+    __asm {
+        cli
+        popall
+    }
+    return;
+}
+
+void dskissue(bios_reg* regs) {
+    // Hardware entry masks interrupts. Publish all RAM state and LBA before
+    // writing the operation port; its low byte starts the worker immediately.
+    if (*disk_active || io_read(DISK_STATUS_PORT) == DC_STATUS_BUSY ||
+        io_read(DISK_OPER_PORT) != 0) {
+        regs.edx = BIOS_DISK_BUSY;
+        regs.ecx = *disk_buffer_index;
+        return;
+    }
+    uint32 oper = regs.eex;
+    uint32 lba = regs.edx;
+    uint32 count = oper >> 16;
+    uint8 operation = oper & 255;
+    uint8 mode = regs.eax & 255;
+    if ((operation != DISK_OPER_READ && operation != DISK_OPER_WRITE) ||
+        count == 0 || mode > BIOS_DISK_NONBLOCKING || regs.si == NULL ||
+        regs.si > 0xffffffff - (count << 9) || lba > 0xffffffff - (count - 1)) {
+        regs.edx = BIOS_DISK_INVALID;
+        regs.ecx = 0;
+        return;
+    }
+    *disk_buffer_ptr = regs.si;
+    *disk_buffer_index = 0;
+    *disk_transfer_words = count << 8;
+    *disk_command = oper;
+    *disk_result = BIOS_DISK_BUSY;
+    *disk_active = 1;
+    io_write(DISK_LBA_PORT, lba);
+    io_write(DISK_OPER_PORT, oper);
+    if (mode == BIOS_DISK_BLOCKING) dskwait(regs);
+    else dskstat(regs);
+    return;
+}
+
+void dskstat(bios_reg* regs) {
+    regs.edx = *disk_result;
+    if (*disk_active) regs.edx = BIOS_DISK_BUSY;
+    regs.ecx = *disk_buffer_index;
+    return;
+}
+
+void dskwait(bios_reg* regs) {
+    // Like keyboard_read, enable interrupts and poll instead of using HLT:
+    // a completion arriving just before HLT would otherwise be missed.
+    __asm sli
+    while (*disk_active) ;
+    __asm cli
+    dskstat(regs);
+    return;
+}
+
+void dskactive(bios_reg* regs) {
+    regs.edx = io_read(DISK_ACTIVE_PORT);
+    return;
+}
+
+// INT 0x0A handles controller reasons, never the interrupted program's AH.
+// It updates persistent RAM state, not the interrupted program's registers.
+__interrupt void BIOS_DISK() {
+    __asm {
+        pshall
+    }
+    uint8 code = io_read(DISK_INTERRUPT_PORT);
+    if (*disk_active) {
+        if (code == DISK_INTERRUPT_DATA_READY) dskread();
+        else if (code == DISK_INTERRUPT_WRITE_READY) dskwrite();
+        else if (code == DISK_INTERRUPT_OPERATION_COMPLETE) opercomplete();
+        else if (code == DISK_INTERRUPT_OPERATION_UNKNOWN) {
+            *disk_result = BIOS_DISK_INVALID;
+            *disk_active = 0;
+        }
+        else if (code == DISK_INTERRUPT_OPERATION_FAILED ||
+                 code == DISK_INTERRUPT_READ_PARTIAL ||
+                 code == DISK_INTERRUPT_WRITE_PARTIAL) operfailed();
+    }
+    // Ack data, completion and failure notifications, even a stray idle IRQ.
+    io_write(DISK_INTERRUPT_PORT, 0);
+    __asm {
+        popall
+    }
+    return;
+}
+
+void dskread() {
+    if ((*disk_command & 255) != DISK_OPER_READ ||
+        *disk_buffer_index >= *disk_transfer_words) {
+        *disk_result = BIOS_DISK_FAILED;
+        return;
+    }
+    // Disk words carry the first byte in the low lane. Explicit byte stores
+    // preserve the raw sector bytes despite the VM's big-endian RAM words.
+    uint16 word = io_read(DISK_DATA_PORT);
+    uint8* buffer = *disk_buffer_ptr;
+    uint32 offset = *disk_buffer_index << 1;
+    buffer[offset] = word & 255;
+    buffer[offset + 1] = word >> 8;
+    *disk_buffer_index += 1;
+    return;
+}
+
+void dskwrite() {
+    if ((*disk_command & 255) != DISK_OPER_WRITE ||
+        *disk_buffer_index >= *disk_transfer_words) {
+        *disk_result = BIOS_DISK_FAILED;
+        return;
+    }
+    uint8* buffer = *disk_buffer_ptr;
+    uint32 offset = *disk_buffer_index << 1;
+    uint16 word = (uint32)buffer[offset] | ((uint32)buffer[offset + 1] << 8);
+    io_write(DISK_DATA_PORT, word);
+    *disk_buffer_index += 1;
+    return;
+}
+
+void opercomplete() {
+    if (*disk_buffer_index == *disk_transfer_words && *disk_result == BIOS_DISK_BUSY)
+        *disk_result = BIOS_DISK_OK;
+    else *disk_result = BIOS_DISK_FAILED;
+    *disk_active = 0;
+    return;
+}
+void operfailed() {
+    *disk_result = BIOS_DISK_FAILED;
+    *disk_active = 0;
+    return;
+}
+
+void*[] disk_table = {dskissue, dskstat, dskwait, dskactive};
+
+// ---------- BIOS TIMING SERVICES ---------- //
+
+struct btimer {
+	void* callback;
+	void* args;
+	uint32 deadline;
+    uint8 active;
+}
+
+__interrupt void BIOS_TIMING() {
+	__asm {
+		pshall
+	}
+	bios_reg* regs;
+	uint8 code;
+	__asm {
+		mov regs, sp
+		mov code, ah
+	}
+	
+	timing_table[code](regs);
+	__asm {
+		popall
+	}
+	return;
+}
+
+__freestanding void systime(bios_reg* regs) {
+	__asm {
+		push	bp
+		mov	bp, sp
+		sub	sp, __frame_bytes
+	}
+	
+	regs.edx = *timer_ticks;
+
+	__asm {
+		mov	sp, bp
+		pop	bp
+		ret
+	}
+}
+
+__freestanding void settimer(bios_reg* regs) {
+	__asm {
+		push	bp
+		mov	bp, sp
+		sub	sp, __frame_bytes
+	}
+
+    btimer* t = NULL;
+
+    for(int i = 0; i < 3; i++) {
+        if (!timers[i].active) t = &timers[i]; 
+    }
+
+    if (!t) {
+        regs.edx = NULL;
+        __asm {
+            mov sp, bp
+            pop bp
+            ret
+        }
+    }
+
+    uint32 deadline = *timer_ticks + (regs.edx / *timer_interval);
+
+    t.callback = regs.si;
+    t.args = regs.di;
+    t.deadline = deadline;
+    t.active = 1;
+
+    regs.edx = (uint32) t;
+
+	__asm {
+		mov	sp, bp
+		pop	bp
+		ret
+	}
+}
+
+void*[] timing_table = {systime, settimer};
+
+// ---------- BIOS TIMER HANDLER ---------- //
+
+__interrupt void BIOS_TIMER() {
+	__asm {
+		pshall
+	}
+	bios_reg* regs;
+	__asm {
+		mov regs, sp
+	}
+	*timer_ticks += 1;
+
+    for(int i = 0; i < 3; i++) {
+        if (timers[i].active && timers[i].deadline <= *timer_ticks) {
+            timers[i].active = 0;
+            timers[i].callback(timers[i].args);
+        }
+    }
+
+	__asm {
+		popall
+	}
+	return;
+}
+
+// ---------- BIOS KEYBOARD HANDLER ---------- //
+
+__interrupt void BIOS_KEYBOARD() {
+    __asm {
+        pshall
+    }
+    uint8 code;
+    __asm {
+        inp code, KEYBOARD_DATA_PORT
+    }
+    uint16 index = *kb_write;
+    uint16 next = (index + 1) % KB_BUFFER_SIZE;
+    // Keep one slot empty to distinguish full from empty. Drop the newest key
+    // on overflow, preserving the order of the keys already waiting.
+    if (code != 0 && next != *kb_read) {
+        kb_buffer[index] = code;
+        *kb_write = next;
+    }
+    __asm {
+        popall
+    }
+    return;
+}
+
+[SECTION "BIOS_MUTABLE_DATA"]
+
+uint32* timer_ticks =   (uint32)  MUTABLE_DATA_BASE;
+uint32* cursorX =       (uint32)  timer_ticks + sizeof(uint32);
+uint32* cursorY =       (uint32)  cursorX + sizeof(uint32);
+uint32* width =         (uint32)  cursorY + sizeof(uint32);
+uint32* height =        (uint32)  width + sizeof(uint32);
+uint8* kb_buffer =      (uint32)  height + sizeof(uint32);
+uint16* kb_read =       (uint32)  kb_buffer + KB_BUFFER_SIZE;
+uint16* kb_write =      (uint32)  kb_read + sizeof(uint16);
+btimer* timers =        (uint32)  kb_write + sizeof(uint16);
+uint32* timer_interval = (uint32) timers + (sizeof(btimer) * 10);
+
+uint8** disk_buffer_ptr = (uint32) timer_interval + sizeof(uint32);
+uint32* disk_buffer_index = (uint32) disk_buffer_ptr + sizeof(uint8**);
+uint32* disk_transfer_words = (uint32) disk_buffer_index + sizeof(uint32);
+uint32* disk_command = (uint32) disk_transfer_words + sizeof(uint32);
+uint32* disk_result = (uint32) disk_command + sizeof(uint32);
+uint8* disk_active = (uint32) disk_result + sizeof(uint32);
+
+[SECTION "BIOS_DATA"]
+
+const void* bootloader = BOOTLOADER_ADDR;
+
+const uint32 stack_bound_addr = 0x400;
+// The formatter's unoptimized float path needs about 1.5 KiB including callees.
+// Keep the stack below the bootloader at 0x2800 and above mutable BIOS data.
+const uint32 stack_len = 0x800;
+
+const void*[256] interruptv_table = {
+	BIOS_EXCEPTIONS, // 0x00 BIOS EXCEPTIONS
+	BIOS_IO, // 0x01 BIOS IO SERVICES
+	BIOS_DISK_SERVICES, // 0x02 BIOS DISK SERVICES
+	BIOS_TIMING, // 0x03 => BIOS TIMING SERVICES
+	0, // 0x04
+	0, // 0x05
+	0, // 0x06
+	0, // 0x07
+	0, // 0x08
+	0, // 0x09
+	BIOS_DISK, // 0x0A BIOS DISK ISR
+	0, // 0x0B
+	0, // 0x0C
+	0, // 0x0D
+	0, // 0x0E
+	0, // 0x0F
+	0, // 0x10
+	0, // 0x11
+	0, // 0x12
+	0, // 0x13
+	0, // 0x14
+	0, // 0x15
+	0, // 0x16
+	0, // 0x17
+	0, // 0x18
+	0, // 0x19
+	0, // 0x1A
+	0, // 0x1B
+	0, // 0x1C
+	0, // 0x1D
+	0, // 0x1E
+	0, // 0x1F
+	BIOS_TIMER, // 0x20 BIOS TIMER HANDLER
+	BIOS_KEYBOARD, // 0x21 BIOS KEYBOARD HANDLER
+	0, // 0x22
+	0, // 0x23
+	0, // 0x24
+	0, // 0x25
+	0, // 0x26
+	0, // 0x27
+	0, // 0x28
+	0, // 0x29
+	0, // 0x2A
+	0, // 0x2B
+	0, // 0x2C
+	0, // 0x2D
+	0, // 0x2E
+	0, // 0x2F
+	0, // 0x30
+	0, // 0x31
+	0, // 0x32
+	0, // 0x33
+	0, // 0x34
+	0, // 0x35
+	0, // 0x36
+	0, // 0x37
+	0, // 0x38
+	0, // 0x39
+	0, // 0x3A
+	0, // 0x3B
+	0, // 0x3C
+	0, // 0x3D
+	0, // 0x3E
+	0, // 0x3F
+	0, // 0x40
+	0, // 0x41
+	0, // 0x42
+	0, // 0x43
+	0, // 0x44
+	0, // 0x45
+	0, // 0x46
+	0, // 0x47
+	0, // 0x48
+	0, // 0x49
+	0, // 0x4A
+	0, // 0x4B
+	0, // 0x4C
+	0, // 0x4D
+	0, // 0x4E
+	0, // 0x4F
+	0, // 0x50
+	0, // 0x51
+	0, // 0x52
+	0, // 0x53
+	0, // 0x54
+	0, // 0x55
+	0, // 0x56
+	0, // 0x57
+	0, // 0x58
+	0, // 0x59
+	0, // 0x5A
+	0, // 0x5B
+	0, // 0x5C
+	0, // 0x5D
+	0, // 0x5E
+	0, // 0x5F
+	0, // 0x60
+	0, // 0x61
+	0, // 0x62
+	0, // 0x63
+	0, // 0x64
+	0, // 0x65
+	0, // 0x66
+	0, // 0x67
+	0, // 0x68
+	0, // 0x69
+	0, // 0x6A
+	0, // 0x6B
+	0, // 0x6C
+	0, // 0x6D
+	0, // 0x6E
+	0, // 0x6F
+	0, // 0x70
+	0, // 0x71
+	0, // 0x72
+	0, // 0x73
+	0, // 0x74
+	0, // 0x75
+	0, // 0x76
+	0, // 0x77
+	0, // 0x78
+	0, // 0x79
+	0, // 0x7A
+	0, // 0x7B
+	0, // 0x7C
+	0, // 0x7D
+	0, // 0x7E
+	0, // 0x7F
+	0, // 0x80
+	0, // 0x81
+	0, // 0x82
+	0, // 0x83
+	0, // 0x84
+	0, // 0x85
+	0, // 0x86
+	0, // 0x87
+	0, // 0x88
+	0, // 0x89
+	0, // 0x8A
+	0, // 0x8B
+	0, // 0x8C
+	0, // 0x8D
+	0, // 0x8E
+	0, // 0x8F
+	0, // 0x90
+	0, // 0x91
+	0, // 0x92
+	0, // 0x93
+	0, // 0x94
+	0, // 0x95
+	0, // 0x96
+	0, // 0x97
+	0, // 0x98
+	0, // 0x99
+	0, // 0x9A
+	0, // 0x9B
+	0, // 0x9C
+	0, // 0x9D
+	0, // 0x9E
+	0, // 0x9F
+	0, // 0xA0
+	0, // 0xA1
+	0, // 0xA2
+	0, // 0xA3
+	0, // 0xA4
+	0, // 0xA5
+	0, // 0xA6
+	0, // 0xA7
+	0, // 0xA8
+	0, // 0xA9
+	0, // 0xAA
+	0, // 0xAB
+	0, // 0xAC
+	0, // 0xAD
+	0, // 0xAE
+	0, // 0xAF
+	0, // 0xB0
+	0, // 0xB1
+	0, // 0xB2
+	0, // 0xB3
+	0, // 0xB4
+	0, // 0xB5
+	0, // 0xB6
+	0, // 0xB7
+	0, // 0xB8
+	0, // 0xB9
+	0, // 0xBA
+	0, // 0xBB
+	0, // 0xBC
+	0, // 0xBD
+	0, // 0xBE
+	0, // 0xBF
+	0, // 0xC0
+	0, // 0xC1
+	0, // 0xC2
+	0, // 0xC3
+	0, // 0xC4
+	0, // 0xC5
+	0, // 0xC6
+	0, // 0xC7
+	0, // 0xC8
+	0, // 0xC9
+	0, // 0xCA
+	0, // 0xCB
+	0, // 0xCC
+	0, // 0xCD
+	0, // 0xCE
+	0, // 0xCF
+	0, // 0xD0
+	0, // 0xD1
+	0, // 0xD2
+	0, // 0xD3
+	0, // 0xD4
+	0, // 0xD5
+	0, // 0xD6
+	0, // 0xD7
+	0, // 0xD8
+	0, // 0xD9
+	0, // 0xDA
+	0, // 0xDB
+	0, // 0xDC
+	0, // 0xDD
+	0, // 0xDE
+	0, // 0xDF
+	0, // 0xE0
+	0, // 0xE1
+	0, // 0xE2
+	0, // 0xE3
+	0, // 0xE4
+	0, // 0xE5
+	0, // 0xE6
+	0, // 0xE7
+	0, // 0xE8
+	0, // 0xE9
+	0, // 0xEA
+	0, // 0xEB
+	0, // 0xEC
+	0, // 0xED
+	0, // 0xEE
+	0, // 0xEF
+	0, // 0xF0
+	0, // 0xF1
+	0, // 0xF2
+	0, // 0xF3
+	0, // 0xF4
+	0, // 0xF5
+	0, // 0xF6
+	0, // 0xF7
+	0, // 0xF8
+	0, // 0xF9
+	0, // 0xFA
+	0, // 0xFB
+	0, // 0xFC
+	0, // 0xFD
+	0, // 0xFE
+	0, // 0xFF
+};
+
+uint32* fb = FB_ADDR;
+
+
+// ' ' (ASCII 32)
+const uint8[16] FONT_SPACE = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+};
+
+// '!' (ASCII 33)
+const uint8[16] FONT_EXCLAMATION = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00011000,
+    0b00111100,
+    0b00111100,
+    0b00111100,
+    0b00111100,
+    0b00011000,
+    0b00011000,
+    0b00000000,
+    0b00011000,
+    0b00011000,
+    0b00000000,
+    0b00000000,
+};
+
+// '"' (ASCII 34)
+const uint8[16] FONT_QUOTE = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00110110,
+    0b00110110,
+    0b00110110,
+    0b00110110,
+    0b00010100,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+};
+
+// '#' (ASCII 35)
+const uint8[16] FONT_HASH = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b01101100,
+    0b01101100,
+    0b01101100,
+    0b11111110,
+    0b01101100,
+    0b01101100,
+    0b11111110,
+    0b01101100,
+    0b01101100,
+    0b01101100,
+    0b00000000,
+    0b00000000,
+};
+
+// '$' (ASCII 36)
+const uint8[16] FONT_DOLLAR = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00011000,
+    0b00011000,
+    0b01111100,
+    0b11000110,
+    0b11000000,
+    0b01111000,
+    0b00111100,
+    0b00000110,
+    0b11000110,
+    0b01111100,
+    0b00011000,
+    0b00011000,
+    0b00000000,
+};
+
+// '%' (ASCII 37)
+const uint8[16] FONT_PERCENT = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b01100010,
+    0b01100110,
+    0b00001100,
+    0b00011000,
+    0b00110000,
+    0b01100110,
+    0b11000110,
+    0b00000000,
+    0b00000000,
+};
+
+// '&' (ASCII 38)
+const uint8[16] FONT_AMPERSAND = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00111000,
+    0b01101100,
+    0b00111000,
+    0b00110000,
+    0b01110110,
+    0b01111110,
+    0b11001100,
+    0b11001100,
+    0b11001100,
+    0b01110110,
+    0b00000000,
+    0b00000000,
+};
+
+// ''' (ASCII 39)
+const uint8[16] FONT_APOSTROPHE = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00001100,
+    0b00001100,
+    0b00001100,
+    0b00011000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+};
+
+// '(' (ASCII 40)
+const uint8[16] FONT_LPAREN = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00001100,
+    0b00011000,
+    0b00110000,
+    0b00110000,
+    0b00110000,
+    0b00110000,
+    0b00110000,
+    0b00110000,
+    0b00011000,
+    0b00001100,
+    0b00000000,
+    0b00000000,
+};
+
+// ')' (ASCII 41)
+const uint8[16] FONT_RPAREN = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00110000,
+    0b00011000,
+    0b00001100,
+    0b00001100,
+    0b00001100,
+    0b00001100,
+    0b00001100,
+    0b00001100,
+    0b00011000,
+    0b00110000,
+    0b00000000,
+    0b00000000,
+};
+
+// '*' (ASCII 42)
+const uint8[16] FONT_ASTERISK = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b01101100,
+    0b00111000,
+    0b11111110,
+    0b00111000,
+    0b01101100,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+};
+
+// '+' (ASCII 43)
+const uint8[16] FONT_PLUS = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00011000,
+    0b00011000,
+    0b01111110,
+    0b00011000,
+    0b00011000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+};
+
+// ',' (ASCII 44)
+const uint8[16] FONT_COMMA = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00001100,
+    0b00001100,
+    0b00001100,
+    0b00011000,
+    0b00000000,
+    0b00000000,
+};
+
+// '-' (ASCII 45)
+const uint8[16] FONT_MINUS = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b11111110,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+};
+
+// '.' (ASCII 46)
+const uint8[16] FONT_DOT = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00011000,
+    0b00011000,
+    0b00000000,
+    0b00000000,
+};
+
+// '/' (ASCII 47)
+const uint8[16] FONT_SLASH = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000010,
+    0b00000110,
+    0b00001100,
+    0b00011000,
+    0b00110000,
+    0b01100000,
+    0b11000000,
+    0b10000000,
+    0b00000000,
+    0b00000000,
+};
+
+// '0' (ASCII 48)
+const uint8[16] FONT_DIGIT_0 = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b01111100,
+    0b11000110,
+    0b11000110,
+    0b11001110,
+    0b11011110,
+    0b11110110,
+    0b11100110,
+    0b11000110,
+    0b11000110,
+    0b01111100,
+    0b00000000,
+    0b00000000,
+};
+
+// '1' (ASCII 49)
+const uint8[16] FONT_DIGIT_1 = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00011000,
+    0b01111000,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b01111110,
+    0b00000000,
+    0b00000000,
+};
+
+// '2' (ASCII 50)
+const uint8[16] FONT_DIGIT_2 = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b01111100,
+    0b11000110,
+    0b11000110,
+    0b00000110,
+    0b00001100,
+    0b00011000,
+    0b00110000,
+    0b01100000,
+    0b11000110,
+    0b11111110,
+    0b00000000,
+    0b00000000,
+};
+
+// '3' (ASCII 51)
+const uint8[16] FONT_DIGIT_3 = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b01111100,
+    0b11000110,
+    0b00000110,
+    0b00000110,
+    0b00111100,
+    0b00000110,
+    0b00000110,
+    0b00000110,
+    0b11000110,
+    0b01111100,
+    0b00000000,
+    0b00000000,
+};
+
+// '4' (ASCII 52)
+const uint8[16] FONT_DIGIT_4 = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00001100,
+    0b00011100,
+    0b00111100,
+    0b01101100,
+    0b11001100,
+    0b11001100,
+    0b11111110,
+    0b00001100,
+    0b00001100,
+    0b00011110,
+    0b00000000,
+    0b00000000,
+};
+
+// '5' (ASCII 53)
+const uint8[16] FONT_DIGIT_5 = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b11111110,
+    0b11000000,
+    0b11000000,
+    0b11000000,
+    0b11111100,
+    0b00000110,
+    0b00000110,
+    0b00000110,
+    0b11000110,
+    0b01111100,
+    0b00000000,
+    0b00000000,
+};
+
+// '6' (ASCII 54)
+const uint8[16] FONT_DIGIT_6 = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b01111100,
+    0b11000110,
+    0b11000000,
+    0b11000000,
+    0b11111100,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b01111100,
+    0b00000000,
+    0b00000000,
+};
+
+// '7' (ASCII 55)
+const uint8[16] FONT_DIGIT_7 = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b11111110,
+    0b11000110,
+    0b00000110,
+    0b00001100,
+    0b00011000,
+    0b00110000,
+    0b00110000,
+    0b00110000,
+    0b00110000,
+    0b00110000,
+    0b00000000,
+    0b00000000,
+};
+
+// '8' (ASCII 56)
+const uint8[16] FONT_DIGIT_8 = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b01111100,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b01111100,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b01111100,
+    0b00000000,
+    0b00000000,
+};
+
+// '9' (ASCII 57)
+const uint8[16] FONT_DIGIT_9 = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b01111100,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b01111110,
+    0b00000110,
+    0b00000110,
+    0b11000110,
+    0b01111100,
+    0b00000000,
+    0b00000000,
+};
+
+// ':' (ASCII 58)
+const uint8[16] FONT_COLON = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00001100,
+    0b00001100,
+    0b00000000,
+    0b00000000,
+    0b00001100,
+    0b00001100,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+};
+
+// ';' (ASCII 59)
+const uint8[16] FONT_SEMICOLON = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00001100,
+    0b00001100,
+    0b00000000,
+    0b00000000,
+    0b00001100,
+    0b00001100,
+    0b00001100,
+    0b00011000,
+    0b00000000,
+    0b00000000,
+};
+
+// '<' (ASCII 60)
+const uint8[16] FONT_LT = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00001100,
+    0b00011000,
+    0b00110000,
+    0b01100000,
+    0b11000000,
+    0b01100000,
+    0b00110000,
+    0b00011000,
+    0b00001100,
+    0b00000000,
+    0b00000000,
+};
+
+// '=' (ASCII 61)
+const uint8[16] FONT_EQUAL = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b11111110,
+    0b00000000,
+    0b11111110,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+};
+
+// '>' (ASCII 62)
+const uint8[16] FONT_GT = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b01100000,
+    0b00110000,
+    0b00011000,
+    0b00001100,
+    0b00000110,
+    0b00001100,
+    0b00011000,
+    0b00110000,
+    0b01100000,
+    0b00000000,
+    0b00000000,
+};
+
+// '?' (ASCII 63)
+const uint8[16] FONT_QUESTION = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b01111100,
+    0b11000110,
+    0b11000110,
+    0b00001100,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00000000,
+    0b00011000,
+    0b00011000,
+    0b00000000,
+    0b00000000,
+};
+
+// '@' (ASCII 64)
+const uint8[16] FONT_AT = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b01111100,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b11011110,
+    0b11011110,
+    0b11011110,
+    0b11011100,
+    0b11000000,
+    0b01111110,
+    0b00000000,
+    0b00000000,
+};
+
+// 'A' (ASCII 65)
+const uint8[16] FONT_UPPERCASE_A = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00111000,
+    0b01101100,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b11111110,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b00000000,
+    0b00000000,
+};
+
+// 'B' (ASCII 66)
+const uint8[16] FONT_UPPERCASE_B = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b11111100,
+    0b01100110,
+    0b01100110,
+    0b01100110,
+    0b01111100,
+    0b01100110,
+    0b01100110,
+    0b01100110,
+    0b01100110,
+    0b11111100,
+    0b00000000,
+    0b00000000,
+};
+
+// 'C' (ASCII 67)
+const uint8[16] FONT_UPPERCASE_C = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00111100,
+    0b01100110,
+    0b11000010,
+    0b11000000,
+    0b11000000,
+    0b11000000,
+    0b11000000,
+    0b11000010,
+    0b01100110,
+    0b00111100,
+    0b00000000,
+    0b00000000,
+};
+
+// 'D' (ASCII 68)
+const uint8[16] FONT_UPPERCASE_D = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b11111000,
+    0b01101100,
+    0b01100110,
+    0b01100110,
+    0b01100110,
+    0b01100110,
+    0b01100110,
+    0b01100110,
+    0b01101100,
+    0b11111000,
+    0b00000000,
+    0b00000000,
+};
+
+// 'E' (ASCII 69)
+const uint8[16] FONT_UPPERCASE_E = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b11111110,
+    0b01100110,
+    0b01100000,
+    0b01100100,
+    0b01111100,
+    0b01100100,
+    0b01100000,
+    0b01100000,
+    0b01100110,
+    0b11111110,
+    0b00000000,
+    0b00000000,
+};
+
+// 'F' (ASCII 70)
+const uint8[16] FONT_UPPERCASE_F = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b11111110,
+    0b01100110,
+    0b01100000,
+    0b01100100,
+    0b01111100,
+    0b01100100,
+    0b01100000,
+    0b01100000,
+    0b01100000,
+    0b11110000,
+    0b00000000,
+    0b00000000,
+};
+
+// 'G' (ASCII 71)
+const uint8[16] FONT_UPPERCASE_G = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b01111100,
+    0b11000110,
+    0b11000110,
+    0b11000000,
+    0b11000000,
+    0b11000000,
+    0b11001110,
+    0b11000110,
+    0b11000110,
+    0b01111100,
+    0b00000000,
+    0b00000000,
+};
+
+// 'H' (ASCII 72)
+const uint8[16] FONT_UPPERCASE_H = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b11111110,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b00000000,
+    0b00000000,
+};
+
+// 'I' (ASCII 73)
+const uint8[16] FONT_UPPERCASE_I = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00111100,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00111100,
+    0b00000000,
+    0b00000000,
+};
+
+// 'J' (ASCII 74)
+const uint8[16] FONT_UPPERCASE_J = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00111100,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b11011000,
+    0b11011000,
+    0b01110000,
+    0b00000000,
+    0b00000000,
+};
+
+// 'K' (ASCII 75)
+const uint8[16] FONT_UPPERCASE_K = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b11000110,
+    0b11000110,
+    0b11001100,
+    0b11011000,
+    0b11110000,
+    0b11110000,
+    0b11011000,
+    0b11001100,
+    0b11000110,
+    0b11000110,
+    0b00000000,
+    0b00000000,
+};
+
+// 'L' (ASCII 76)
+const uint8[16] FONT_UPPERCASE_L = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b11110000,
+    0b01100000,
+    0b01100000,
+    0b01100000,
+    0b01100000,
+    0b01100000,
+    0b01100000,
+    0b01100010,
+    0b01100110,
+    0b11111110,
+    0b00000000,
+    0b00000000,
+};
+
+// 'M' (ASCII 77)
+const uint8[16] FONT_UPPERCASE_M = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b11000110,
+    0b11000110,
+    0b11101110,
+    0b11101110,
+    0b11111110,
+    0b11010110,
+    0b11010110,
+    0b11010110,
+    0b11000110,
+    0b11000110,
+    0b00000000,
+    0b00000000,
+};
+
+// 'N' (ASCII 78)
+const uint8[16] FONT_UPPERCASE_N = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b11000110,
+    0b11000110,
+    0b11100110,
+    0b11100110,
+    0b11110110,
+    0b11011110,
+    0b11001110,
+    0b11001110,
+    0b11000110,
+    0b11000110,
+    0b00000000,
+    0b00000000,
+};
+
+// 'O' (ASCII 79)
+const uint8[16] FONT_UPPERCASE_O = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b01111100,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b01111100,
+    0b00000000,
+    0b00000000,
+};
+
+// 'P' (ASCII 80)
+const uint8[16] FONT_UPPERCASE_P = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b11111100,
+    0b01100110,
+    0b01100110,
+    0b01100110,
+    0b01100110,
+    0b01111100,
+    0b01100000,
+    0b01100000,
+    0b01100000,
+    0b11110000,
+    0b00000000,
+    0b00000000,
+};
+
+// 'Q' (ASCII 81)
+const uint8[16] FONT_UPPERCASE_Q = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b01111100,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b11010110,
+    0b11010110,
+    0b01111100,
+    0b00000110,
+    0b00000000,
+    0b00000000,
+};
+
+// 'R' (ASCII 82)
+const uint8[16] FONT_UPPERCASE_R = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b11111100,
+    0b01100110,
+    0b01100110,
+    0b01100110,
+    0b01111100,
+    0b01111000,
+    0b01101100,
+    0b01100110,
+    0b01100110,
+    0b11100110,
+    0b00000000,
+    0b00000000,
+};
+
+// 'S' (ASCII 83)
+const uint8[16] FONT_UPPERCASE_S = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b01111100,
+    0b11000110,
+    0b11000000,
+    0b11000000,
+    0b01110000,
+    0b00011100,
+    0b00000110,
+    0b00000110,
+    0b11000110,
+    0b01111100,
+    0b00000000,
+    0b00000000,
+};
+
+// 'T' (ASCII 84)
+const uint8[16] FONT_UPPERCASE_T = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b01111110,
+    0b01011010,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00111100,
+    0b00000000,
+    0b00000000,
+};
+
+// 'U' (ASCII 85)
+const uint8[16] FONT_UPPERCASE_U = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b01111100,
+    0b00000000,
+    0b00000000,
+};
+
+// 'V' (ASCII 86)
+const uint8[16] FONT_UPPERCASE_V = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b01101100,
+    0b00111000,
+    0b00010000,
+    0b00000000,
+    0b00000000,
+};
+
+// 'W' (ASCII 87)
+const uint8[16] FONT_UPPERCASE_W = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b11010110,
+    0b11010110,
+    0b11010110,
+    0b11111110,
+    0b11101110,
+    0b11000110,
+    0b11000110,
+    0b00000000,
+    0b00000000,
+};
+
+// 'X' (ASCII 88)
+const uint8[16] FONT_UPPERCASE_X = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b01101100,
+    0b00111000,
+    0b00111000,
+    0b01101100,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b00000000,
+    0b00000000,
+};
+
+// 'Y' (ASCII 89)
+const uint8[16] FONT_UPPERCASE_Y = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b01100110,
+    0b01100110,
+    0b01100110,
+    0b01100110,
+    0b01100110,
+    0b00111100,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00111100,
+    0b00000000,
+    0b00000000,
+};
+
+// 'Z' (ASCII 90)
+const uint8[16] FONT_UPPERCASE_Z = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b11111110,
+    0b11000110,
+    0b10000110,
+    0b00001100,
+    0b00011000,
+    0b00110000,
+    0b01100000,
+    0b11000010,
+    0b11000110,
+    0b11111110,
+    0b00000000,
+    0b00000000,
+};
+
+// '[' (ASCII 91)
+const uint8[16] FONT_LBRACKET = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b01111100,
+    0b01100000,
+    0b01100000,
+    0b01100000,
+    0b01100000,
+    0b01100000,
+    0b01100000,
+    0b01100000,
+    0b01100000,
+    0b01111100,
+    0b00000000,
+    0b00000000,
+};
+
+// '\' (ASCII 92)
+const uint8[16] FONT_BACKSLASH = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b10000000,
+    0b11000000,
+    0b01100000,
+    0b00110000,
+    0b00011000,
+    0b00001100,
+    0b00000110,
+    0b00000010,
+    0b00000000,
+    0b00000000,
+};
+
+// ']' (ASCII 93)
+const uint8[16] FONT_RBRACKET = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b01111100,
+    0b00001100,
+    0b00001100,
+    0b00001100,
+    0b00001100,
+    0b00001100,
+    0b00001100,
+    0b00001100,
+    0b00001100,
+    0b01111100,
+    0b00000000,
+    0b00000000,
+};
+
+// '^' (ASCII 94)
+const uint8[16] FONT_CARET = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00010000,
+    0b00111000,
+    0b01101100,
+    0b11000110,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+};
+
+// '_' (ASCII 95)
+const uint8[16] FONT_UNDERSCORE = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b11111111,
+    0b00000000,
+};
+
+// '`' (ASCII 96)
+const uint8[16] FONT_BACKTICK = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00001100,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+};
+
+// 'a' (ASCII 97)
+const uint8[16] FONT_LOWERCASE_A = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b01111000,
+    0b00001100,
+    0b01111100,
+    0b11001100,
+    0b11001100,
+    0b11011100,
+    0b01110110,
+    0b00000000,
+    0b00000000,
+};
+
+// 'b' (ASCII 98)
+const uint8[16] FONT_LOWERCASE_B = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b11100000,
+    0b01100000,
+    0b01100000,
+    0b01111100,
+    0b01100110,
+    0b01100110,
+    0b01100110,
+    0b01100110,
+    0b01100110,
+    0b11111100,
+    0b00000000,
+    0b00000000,
+};
+
+// 'c' (ASCII 99)
+const uint8[16] FONT_LOWERCASE_C = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b01111100,
+    0b11000110,
+    0b11000000,
+    0b11000000,
+    0b11000000,
+    0b11000110,
+    0b01111100,
+    0b00000000,
+    0b00000000,
+};
+
+// 'd' (ASCII 100)
+const uint8[16] FONT_LOWERCASE_D = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00011100,
+    0b00001100,
+    0b00001100,
+    0b01111100,
+    0b11001100,
+    0b11001100,
+    0b11001100,
+    0b11001100,
+    0b11001100,
+    0b01111110,
+    0b00000000,
+    0b00000000,
+};
+
+// 'e' (ASCII 101)
+const uint8[16] FONT_LOWERCASE_E = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b01111100,
+    0b11000110,
+    0b11000110,
+    0b11111110,
+    0b11000000,
+    0b11000110,
+    0b01111100,
+    0b00000000,
+    0b00000000,
+};
+
+// 'f' (ASCII 102)
+const uint8[16] FONT_LOWERCASE_F = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00011100,
+    0b00110110,
+    0b00110000,
+    0b00110000,
+    0b11111100,
+    0b00110000,
+    0b00110000,
+    0b00110000,
+    0b00110000,
+    0b01111000,
+    0b00000000,
+    0b00000000,
+};
+
+// 'g' (ASCII 103)
+const uint8[16] FONT_LOWERCASE_G = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b01110110,
+    0b11001110,
+    0b11000110,
+    0b11000110,
+    0b11001110,
+    0b01110110,
+    0b00000110,
+    0b11000110,
+    0b01111100,
+    0b00000000,
+};
+
+// 'h' (ASCII 104)
+const uint8[16] FONT_LOWERCASE_H = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b11100000,
+    0b01100000,
+    0b01100000,
+    0b01111100,
+    0b01100110,
+    0b01100110,
+    0b01100110,
+    0b01100110,
+    0b01100110,
+    0b11100110,
+    0b00000000,
+    0b00000000,
+};
+
+// 'i' (ASCII 105)
+const uint8[16] FONT_LOWERCASE_I = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00011000,
+    0b00011000,
+    0b00000000,
+    0b00111000,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00111100,
+    0b00000000,
+    0b00000000,
+};
+
+// 'j' (ASCII 106)
+const uint8[16] FONT_LOWERCASE_J = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00001100,
+    0b00001100,
+    0b00000000,
+    0b00011100,
+    0b00001100,
+    0b00001100,
+    0b00001100,
+    0b00001100,
+    0b00001100,
+    0b11001100,
+    0b11001100,
+    0b01111000,
+    0b00000000,
+};
+
+// 'k' (ASCII 107)
+const uint8[16] FONT_LOWERCASE_K = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b11100000,
+    0b01100000,
+    0b01100000,
+    0b01100110,
+    0b01100110,
+    0b01101100,
+    0b01111000,
+    0b01101100,
+    0b01100110,
+    0b11100110,
+    0b00000000,
+    0b00000000,
+};
+
+// 'l' (ASCII 108)
+const uint8[16] FONT_LOWERCASE_L = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00011100,
+    0b00000000,
+    0b00000000,
+};
+
+// 'm' (ASCII 109)
+const uint8[16] FONT_LOWERCASE_M = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b01101100,
+    0b11111110,
+    0b11010110,
+    0b11010110,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b00000000,
+    0b00000000,
+};
+
+// 'n' (ASCII 110)
+const uint8[16] FONT_LOWERCASE_N = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b11011100,
+    0b01100110,
+    0b01100110,
+    0b01100110,
+    0b01100110,
+    0b01100110,
+    0b01100110,
+    0b00000000,
+    0b00000000,
+};
+
+// 'o' (ASCII 111)
+const uint8[16] FONT_LOWERCASE_O = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b01111100,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b01111100,
+    0b00000000,
+    0b00000000,
+};
+
+// 'p' (ASCII 112)
+const uint8[16] FONT_LOWERCASE_P = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b11011100,
+    0b01100110,
+    0b01100110,
+    0b01100110,
+    0b01100110,
+    0b01111100,
+    0b01100000,
+    0b01100000,
+    0b11110000,
+    0b00000000,
+};
+
+// 'q' (ASCII 113)
+const uint8[16] FONT_LOWERCASE_Q = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b01110110,
+    0b11001100,
+    0b11001100,
+    0b11001100,
+    0b11001100,
+    0b01111100,
+    0b00001100,
+    0b00001100,
+    0b00011110,
+    0b00000000,
+};
+
+// 'r' (ASCII 114)
+const uint8[16] FONT_LOWERCASE_R = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b11011100,
+    0b01100110,
+    0b01100000,
+    0b01100000,
+    0b01100000,
+    0b01100000,
+    0b11110000,
+    0b00000000,
+    0b00000000,
+};
+
+// 's' (ASCII 115)
+const uint8[16] FONT_LOWERCASE_S = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b01111100,
+    0b11000110,
+    0b11000000,
+    0b01111100,
+    0b00000110,
+    0b11000110,
+    0b01111100,
+    0b00000000,
+    0b00000000,
+};
+
+// 't' (ASCII 116)
+const uint8[16] FONT_LOWERCASE_T = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00110000,
+    0b00110000,
+    0b00110000,
+    0b11111100,
+    0b00110000,
+    0b00110000,
+    0b00110000,
+    0b00110000,
+    0b00110110,
+    0b00011100,
+    0b00000000,
+    0b00000000,
+};
+
+// 'u' (ASCII 117)
+const uint8[16] FONT_LOWERCASE_U = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b11001100,
+    0b11001100,
+    0b11001100,
+    0b11001100,
+    0b11001100,
+    0b11001100,
+    0b01110110,
+    0b00000000,
+    0b00000000,
+};
+
+// 'v' (ASCII 118)
+const uint8[16] FONT_LOWERCASE_V = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b01101100,
+    0b00111000,
+    0b00010000,
+    0b00000000,
+    0b00000000,
+};
+
+// 'w' (ASCII 119)
+const uint8[16] FONT_LOWERCASE_W = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b11000110,
+    0b11000110,
+    0b11010110,
+    0b11010110,
+    0b11010110,
+    0b11111110,
+    0b01101100,
+    0b00000000,
+    0b00000000,
+};
+
+// 'x' (ASCII 120)
+const uint8[16] FONT_LOWERCASE_X = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b11000110,
+    0b11000110,
+    0b01101100,
+    0b00111000,
+    0b01101100,
+    0b11000110,
+    0b11000110,
+    0b00000000,
+    0b00000000,
+};
+
+// 'y' (ASCII 121)
+const uint8[16] FONT_LOWERCASE_Y = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b11000110,
+    0b11001110,
+    0b01110110,
+    0b00000110,
+    0b11000110,
+    0b01111100,
+    0b00000000,
+};
+
+// 'z' (ASCII 122)
+const uint8[16] FONT_LOWERCASE_Z = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b11111110,
+    0b10000110,
+    0b00001100,
+    0b00011000,
+    0b00110000,
+    0b01100010,
+    0b11111110,
+    0b00000000,
+    0b00000000,
+};
+
+// '{' (ASCII 123)
+const uint8[16] FONT_LBRACE = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00001110,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b01110000,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00001110,
+    0b00000000,
+    0b00000000,
+};
+
+// '|' (ASCII 124)
+const uint8[16] FONT_PIPE = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00000000,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00000000,
+    0b00000000,
+};
+
+// '}' (ASCII 125)
+const uint8[16] FONT_RBRACE = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b01110000,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00001110,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b00011000,
+    0b01110000,
+    0b00000000,
+    0b00000000,
+};
+
+// '~' (ASCII 126)
+const uint8[16] FONT_TILDE = {
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b01110110,
+    0b11011100,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+    0b00000000,
+};
+
+// Cursor glyph (inverse of space)
+const uint8[16] FONT_CURSOR = {
+    0b11111111,
+    0b11111111,
+    0b11111111,
+    0b11111111,
+    0b11111111,
+    0b11111111,
+    0b11111111,
+    0b11111111,
+    0b11111111,
+    0b11111111,
+    0b11111111,
+    0b11111111,
+    0b11111111,
+    0b11111111,
+    0b11111111,
+    0b11111111,
+};
+
+const uint8[16] FONT_PLACEHOLDER = {
+    0b11111111,
+    0b10000001,
+    0b10000001,
+    0b10000001,
+    0b10000001,
+    0b10000001,
+    0b10000001,
+    0b10000001,
+    0b10000001,
+    0b10000001,
+    0b10000001,
+    0b10000001,
+    0b10000001,
+    0b10000001,
+    0b10000001,
+    0b11111111,
+};
+
+// ASCII lookup table (0–127)
+const uint8*[128] font_ascii_map = {
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    FONT_SPACE,
+    FONT_EXCLAMATION,
+    FONT_QUOTE,
+    FONT_HASH,
+    FONT_DOLLAR,
+    FONT_PERCENT,
+    FONT_AMPERSAND,
+    FONT_APOSTROPHE,
+    FONT_LPAREN,
+    FONT_RPAREN,
+    FONT_ASTERISK,
+    FONT_PLUS,
+    FONT_COMMA,
+    FONT_MINUS,
+    FONT_DOT,
+    FONT_SLASH,
+    FONT_DIGIT_0,
+    FONT_DIGIT_1,
+    FONT_DIGIT_2,
+    FONT_DIGIT_3,
+    FONT_DIGIT_4,
+    FONT_DIGIT_5,
+    FONT_DIGIT_6,
+    FONT_DIGIT_7,
+    FONT_DIGIT_8,
+    FONT_DIGIT_9,
+    FONT_COLON,
+    FONT_SEMICOLON,
+    FONT_LT,
+    FONT_EQUAL,
+    FONT_GT,
+    FONT_QUESTION,
+    FONT_AT,
+    FONT_UPPERCASE_A,
+    FONT_UPPERCASE_B,
+    FONT_UPPERCASE_C,
+    FONT_UPPERCASE_D,
+    FONT_UPPERCASE_E,
+    FONT_UPPERCASE_F,
+    FONT_UPPERCASE_G,
+    FONT_UPPERCASE_H,
+    FONT_UPPERCASE_I,
+    FONT_UPPERCASE_J,
+    FONT_UPPERCASE_K,
+    FONT_UPPERCASE_L,
+    FONT_UPPERCASE_M,
+    FONT_UPPERCASE_N,
+    FONT_UPPERCASE_O,
+    FONT_UPPERCASE_P,
+    FONT_UPPERCASE_Q,
+    FONT_UPPERCASE_R,
+    FONT_UPPERCASE_S,
+    FONT_UPPERCASE_T,
+    FONT_UPPERCASE_U,
+    FONT_UPPERCASE_V,
+    FONT_UPPERCASE_W,
+    FONT_UPPERCASE_X,
+    FONT_UPPERCASE_Y,
+    FONT_UPPERCASE_Z,
+    FONT_LBRACKET,
+    FONT_BACKSLASH,
+    FONT_RBRACKET,
+    FONT_CARET,
+    FONT_UNDERSCORE,
+    FONT_BACKTICK,
+    FONT_LOWERCASE_A,
+    FONT_LOWERCASE_B,
+    FONT_LOWERCASE_C,
+    FONT_LOWERCASE_D,
+    FONT_LOWERCASE_E,
+    FONT_LOWERCASE_F,
+    FONT_LOWERCASE_G,
+    FONT_LOWERCASE_H,
+    FONT_LOWERCASE_I,
+    FONT_LOWERCASE_J,
+    FONT_LOWERCASE_K,
+    FONT_LOWERCASE_L,
+    FONT_LOWERCASE_M,
+    FONT_LOWERCASE_N,
+    FONT_LOWERCASE_O,
+    FONT_LOWERCASE_P,
+    FONT_LOWERCASE_Q,
+    FONT_LOWERCASE_R,
+    FONT_LOWERCASE_S,
+    FONT_LOWERCASE_T,
+    FONT_LOWERCASE_U,
+    FONT_LOWERCASE_V,
+    FONT_LOWERCASE_W,
+    FONT_LOWERCASE_X,
+    FONT_LOWERCASE_Y,
+    FONT_LOWERCASE_Z,
+    FONT_LBRACE,
+    FONT_PIPE,
+    FONT_RBRACE,
+    FONT_TILDE,
+    FONT_CURSOR,
+};

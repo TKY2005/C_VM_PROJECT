@@ -7,6 +7,7 @@
 #include<stdlib.h>
 #include<stdio.h>
 #include<stdint.h>
+#include<string.h>
 
 static pthread_mutex_t keyboard_mutex = PTHREAD_MUTEX_INITIALIZER;
 
@@ -98,7 +99,29 @@ void* window_update(void* arg) {
     SetTargetFPS(d->refresh);
 
     int key;
+    double end_hold_start = 0;
+    bool end_hold_active = false;
+    bool end_reset_requested = false;
     while (!atomic_load(&d->close_requested) && !WindowShouldClose()) {
+
+        if (IsKeyDown(KEY_END)) {
+            if (!end_hold_active) {
+                end_hold_start = GetTime();
+                end_hold_active = true;
+            }
+            else if (!end_reset_requested && GetTime() - end_hold_start >= RESET_HOLD_DURATION) {
+                vm_request_reset();
+                end_reset_requested = true;
+            }
+        } else {
+            end_hold_active = false;
+            end_reset_requested = false;
+        }
+
+        if (IsKeyDown(KEY_F12)) {
+            reg_set_flags(vm_cpu->registers, FLG_T);
+            printf("F12 pressed.\n");
+        }
 
         while ((key = GetKeyPressed()) > 0) {
             if (keyboard_lock() < 0) continue;
@@ -154,6 +177,11 @@ int disp_getw(vm_display* disp, uint16_t* result) {
 int disp_geth(vm_display* disp, uint16_t* result) {
     if (disp == NULL) return -1;
     *result = disp->height;
+    return 0;
+}
+
+int disp_clear_scr(display_arg* arg) {
+    memset(arg->fb->mem, 0x00, arg->fb->size);
     return 0;
 }
 

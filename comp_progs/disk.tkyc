@@ -1,0 +1,16 @@
+[ADDRESS 0x2800]
+
+void main() {
+    __asm {
+        mov ah, 0
+        mov al, 0
+        mov si, &buff
+        mov edx, 0
+        mov eex, 0x00010001
+        int 0x2
+        dbg
+    }
+    return;
+}
+
+char[512] buff;

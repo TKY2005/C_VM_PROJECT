@@ -30,6 +30,11 @@ void cipher() {
         int 0x1
         popall
     }
+
+    display_msg("Do you want to try again (y/N): ");
+    txtinput(s);
+
+    if (s[0] == 'y' || s[0] == 'Y') cipher();
 }
 
 void txtinput(char* s) {
@@ -96,4 +101,4 @@ void xorc(char* s, uint32 key) {
 char* prompt = "Enter text to cipher: ";
 char[256] s;
 
-uint32* bstoi = 0xf9c00ab9;
+uint32* bstoi = 0xf9c00a38;

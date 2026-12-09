@@ -44,12 +44,15 @@ using NodePtr = std::unique_ptr<ParseObject>;
 class Expression : public ParseObject {
     public:
     enum class Kind { Integer, Float, String, Name, Unary, Binary, Assignment,
-                      Call, Index, Member, Cast, Update, Initializer, CompoundLiteral, Placement, Sizeof };
+                      Call, Index, BitExtract, BitConcat, Member, Cast, Update, Initializer, CompoundLiteral, Placement, Sizeof };
     Kind kind = Kind::Integer;
     std::string text;
     Type type;
     Type sizeofType; // Used by sizeof(type); expression form uses operands[0].
     std::optional<uint32_t> sizeofBytes;
+    // Logical width of a constant/range/concatenation operand, capped at 32.
+    // A missing width on a range or concatenation is determined at runtime.
+    std::optional<uint32_t> bitWidth;
     bool addressable = false, writable = false, postfix = false;
     size_t symbol = 0;
     std::vector<std::unique_ptr<Expression>> operands;
@@ -121,6 +124,11 @@ struct InlineAssemblyLine {
     // Structured machine control/stack effects, independent of rendered text.
     std::string opcode, branchTarget, stackRegister;
     bool writesSP = false;
+    // Exact MOV output and raw frame dependencies, recorded before rendering.
+    std::string outputObject, outputRegister;
+    unsigned outputBytes = 0;
+    unsigned outputStorageBytes = 0;
+    bool frameAccess = false;
 };
 class Statement : public ParseObject {
     public:

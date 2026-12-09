@@ -1,4 +1,5 @@
 #include<Compiler.hpp>
+#include<Version.hpp>
 #include<Backend/AssemblyLowering.hpp>
 #include<Driver/AssemblerDriver.hpp>
 #include<filesystem>
@@ -17,10 +18,12 @@ int main(int argc, char** argv) {
                      "Default: -O1, flat TKY bytecode executable (source.tky without -o), with no entry point or startup.\n"
                      "-O0 retains baseline code generation; -O aliases -O1. The last optimization flag wins.\n"
                      "-s lists final assembler symbols and addresses on stdout while writing bytecode.\n"
+                     "-v/--version print the compiler version without compiling a source file.\n"
                      "-S/--emit-asm emit assembly; inspection modes keep text output on stdout or -o.\n";
     };
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
+        if (arg == "-v" || arg == "--version") { std::cout << "TKYC compiler " << tky::compilerVersion << '\n'; return 0; }
         if (arg == "--help" || arg == "-h") { usage(); return 0; }
         if (arg == "-O0") { optimization = tky::OptimizationLevel::O0; continue; }
         if (arg == "-O1" || arg == "-O") { optimization = tky::OptimizationLevel::O1; continue; }

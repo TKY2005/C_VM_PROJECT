@@ -49,6 +49,8 @@ struct FrameCall {
 };
 struct FrameLayout {
     static constexpr uint32_t alignment = 4;
+    static constexpr uint32_t bulkRegisterBytes = 44, bulkSaveBytes = 48;
+    static constexpr int32_t bulkEAX = -4, bulkCS = -36, bulkDS = -40, bulkSS = -44, bulkSP = -48;
     static constexpr int32_t savedBPOffset = 0, returnAddressOffset = 4, firstArgumentOffset = 8;
     std::string functionName, epilogueLabel;
     std::vector<FrameArgument> parameters;
@@ -61,6 +63,8 @@ struct FrameLayout {
     std::vector<FrameCall> calls;
     uint32_t incomingArgumentBytes = 0;
     uint32_t savedRegisterBytes = 0;
+    bool bulkRegisterSave = false; // pshall plus a saved SP below its eleven slots.
+    bool compactBulkSave = false; // Balanced, segment-preserving compiler-only leaf.
     uint32_t allocationBytes = 0; // Prologue subtraction after pushing saved registers.
     uint32_t frameBytes = 0; // Total bytes below bp, including saved registers.
     uint32_t maxOutgoingArgumentBytes = 0; // Dynamic call area, not included in frameBytes.
@@ -76,6 +80,8 @@ struct FrameLayoutOptions {
     // Bind parameter objects to their incoming positive-offset payloads. The IR's
     // initial parameter-copy stores are consumed by assembly planning in this mode.
     bool bindIncomingParameters = false;
+    bool useBulkRegisterSaves = false;
+    bool compactSafeBulkFrames = false;
     // An entry limits ordinary SSA temporary slots to values referenced by the
     // instruction plan. Locals, parameter bindings and aggregate backing objects
     // retain their own storage; no lifetime-based sharing occurs.

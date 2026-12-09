@@ -258,6 +258,17 @@ target_lowering_vm = $(exec_path_d)/lowering_vm$(comp_ext)
 build_lowering_vm: compiler_dirs
 	$(CC) compiler/tests/vm_runner.c $(filter-out $(wildcard ./*.c),$(SRCS)) -o $(target_lowering_vm)
 
+.PHONY: build_store_trace_vm
+build_store_trace_vm: compiler_dirs
+	$(CC) -DTKYC_TRACE_WRITES compiler/regressions/store_trace_vm.c $(filter-out $(wildcard ./*.c),$(SRCS)) -Wl,--wrap=CPU_write_dest,--wrap=CPU_decode_src,--wrap=CPU_decode_dest -o $(exec_path_d)/store_trace_vm$(comp_ext)
+
+.PHONY: test_o1_review
+test_o1_review: compiler_dirs $(COMP_TEST_OBJECTS)
+	$(CCCOMP) $(COMP_TEST_FLAGS) compiler/regressions/o1_review_tests.cpp $(COMP_TEST_OBJECTS) -o $(exec_path_d)/o1_review_tests$(comp_ext)
+	$(exec_path_d)/o1_review_tests$(comp_ext)
+
+test_compiler: test_o1_review
+
 target_assembly_tests = $(exec_path_d)/assembly_lowering_tests$(comp_ext)
 .PHONY: test_assembly_lowering test_lowering_vm
 test_assembly_lowering: compiler_dirs $(COMP_TEST_OBJECTS)
@@ -286,6 +297,14 @@ test_lowering_vm: build_comp build_asm build_lowering_vm build_backend_fixtures
 	$(PYTHON) compiler/tests/lowering_integration.py $(target_compiler) $(target_asm) $(target_lowering_vm) $(target_backend_fixtures) -O1
 	$(PYTHON) compiler/tests/optimization_integration.py $(target_compiler) $(target_lowering_vm)
 
+.PHONY: test_bit_assignment
+test_bit_assignment: build_comp build_asm build_lowering_vm
+	$(PYTHON) compiler/regressions/bit_assignment_integration.py $(target_compiler) $(target_asm) $(target_lowering_vm)
+
+.PHONY: test_bit_concatenation
+test_bit_concatenation: build_comp build_asm build_lowering_vm
+	$(PYTHON) compiler/regressions/bit_concatenation_integration.py $(target_compiler) $(target_asm) $(target_lowering_vm)
+
 # Real BIOS framebuffer, interrupt dispatch, keyboard editing and cursor checks.
 .PHONY: test_bios_io
 test_bios_io: build_comp
@@ -295,6 +314,11 @@ test_bios_io: build_comp
 .PHONY: test_bios_printf
 test_bios_printf: build_comp build_lowering_vm
 	$(PYTHON) comp_progs/tests/printf_integration.py --compiler "$(target_compiler)" --runner "$(target_lowering_vm)"
+
+# BIOS disk ABI and real hardware IRQ handshake, at both optimization levels.
+.PHONY: test_bios_disk
+test_bios_disk: build_comp
+	$(PYTHON) comp_progs/regressions/disk_integration.py --compiler "$(target_compiler)"
 
 PREVIOUS_COMPILER ?= bin/optimization-baseline/tkyc-before.exe
 .PHONY: benchmark_optimizations
@@ -331,6 +355,20 @@ target_vm_timing_tests = $(exec_path_d)/vm_timing_tests$(comp_ext)
 test_vm_timing: compiler_dirs
 	$(CC) -O2 vm/tests/timing_tests.c $(filter-out $(wildcard ./*.c),$(SRCS)) -o $(target_vm_timing_tests)
 	$(target_vm_timing_tests)
+
+# Real disk worker, register ports and idle/in-flight shutdown, without a window.
+target_vm_disk_tests = $(exec_path_d)/vm_disk_tests$(comp_ext)
+.PHONY: test_vm_disks
+test_vm_disks: compiler_dirs
+	$(CC) -O2 vm/tests/disk_tests.c $(filter-out $(wildcard ./*.c),$(SRCS)) -o $(target_vm_disk_tests)
+	$(target_vm_disk_tests) "$(exec_path_d)/vm_disk_test.img"
+
+# Headless shell disk transfers using ordinary file I/O and sN LBA notation.
+target_vm_disk_shell_runner = $(exec_path_d)/vm_disk_shell_runner$(comp_ext)
+.PHONY: test_vm_disk_shell
+test_vm_disk_shell: compiler_dirs build_emu
+	$(CC) vm/tests/disk_shell_runner.c $(filter-out $(wildcard ./*.c),$(SRCS)) -o $(target_vm_disk_shell_runner)
+	$(PYTHON) vm/tests/disk_shell_tests.py "$(target)" "$(target_vm_disk_shell_runner)"
 
 # Editor tooling links the frontend directly, without the assembler CLI bridge.
 target_lsp = $(subst \,/,$(exec_path_r))/tkyc-lsp$(comp_ext)

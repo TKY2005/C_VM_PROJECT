@@ -19,6 +19,12 @@ VS Code support for the TKYC compiler in this repository:
   with navigation and member completion inside its unevaluated operand.
 - Variadic function and callback diagnostics, ellipsis highlighting, and signature
   help for named `...args` tails and variadic callback types.
+- Inclusive bit extraction `n[low : high]`, with operator highlighting, result-type
+  hover, primitive/bound diagnostics, and completion/navigation inside bounds.
+  Writable ranges support assignment, compound assignment, and `++`/`--`, with
+  const/temporary diagnostics. The full-width shorthand `v[:]` supports the same
+  operations. Bit concatenation `@` has highlighting, hover and range diagnostics.
+  Version 2.6.0 bundles the updated server (0.4.0).
 
 The extension starts the bundled native `tkyc-lsp` server. It does not invoke
 the compiler CLI or create bytecode while you type. Editor analysis stops before

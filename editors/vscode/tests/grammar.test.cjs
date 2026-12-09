@@ -42,6 +42,18 @@ test('strings protect comment syntax and block comments carry across lines', () 
   assert.ok(scopeAt('int32 inside */', 'inside', state).scopes.includes('comment.block.tkyc'));
 });
 
+test('bit extraction highlights the range operator and bounds', () => {
+  assert.ok(scopeAt('int8 result=value[0 : 5];', ':').scopes.includes('keyword.operator.tkyc'));
+  assert.ok(scopeAt('int8 result=value[0 : 5];', '5').scopes.includes('constant.numeric.tkyc'));
+  assert.ok(scopeAt('// value[0:5]', ':').scopes.includes('comment.line.double-slash.tkyc'));
+});
+
+test('concatenation and whole-value ranges have operator scopes', () => {
+  assert.ok(scopeAt('uint32 packed=v[:] @ 0b11;', '@').scopes.includes('keyword.operator.tkyc'));
+  assert.ok(scopeAt('uint32 packed=v[:] @ 0b11;', ':').scopes.includes('keyword.operator.tkyc'));
+  assert.ok(scopeAt('char* text="a @ b";', '@').scopes.includes('string.quoted.double.tkyc'));
+});
+
 test('embedded assembly scopes registers and semicolon comments', () => {
   const state = grammar.tokenizeLine('__asm {', textmate.INITIAL).ruleStack;
   assert.ok(scopeAt('mov eax, 42', 'eax', state).scopes.includes('variable.language.register.tkyc'));

@@ -32,6 +32,8 @@ make test_compiler
 make test_frame_layout
 make test_assembly_lowering
 make test_lowering_vm
+make test_bit_assignment
+make test_bit_concatenation
 ```
 
 On this Windows development machine, use `C:/msys64/ucrt64/bin/mingw32-make.exe`
@@ -48,6 +50,8 @@ The Windows release executable includes the MinGW runtimes statically.
 
 ```text
 compiler/tkyc.exe --help
+compiler/tkyc.exe --version
+compiler/tkyc.exe -v
 compiler/tkyc.exe --check compiler/examples/typed_callbacks.tkyc
 compiler/tkyc.exe compiler/examples/complete_program.tkyc -o complete_program.tky
 compiler/tkyc.exe -s bios.tkyc -o bios_comp.tky > bios_comp_symbols.txt
@@ -62,6 +66,10 @@ Normal compilation writes a flat TKY bytecode executable to `-o output.tky`, or
 beside the source with a `.tky` extension when `-o` is omitted. Output names may
 use any extension. `-S` and `--emit-asm` still emit assembly text on stdout or
 to `-o output.asm`. `--emit-ir` selects IR.
+
+`-v` and `--version` print `TKYC compiler 0.1.1` and exit successfully without
+reading a source file or writing output. The version has one definition in
+[Version.hpp](headers/Version.hpp).
 `--check` produces no output on success.
 
 Lowercase `-s` compiles bytecode normally and also lists all final assembler symbols
@@ -203,6 +211,44 @@ function-like macros, or `#include`.
   Assignments associate right to left, postfix chains associate left to right,
   and `else` binds to the nearest unmatched `if`. Empty statements remain explicit
   AST nodes. A loop's body is exactly the following statement.
+- `n[low : high]` extracts inclusive bits numbered from zero at the least
+  significant bit. For example, `int8 v=0xba; v[0 : 5]` produces `0x3a` (58)
+  with type `int8`. The result retains the source primitive type. A range on a
+  writable primitive object supports `=`, compound assignments, and prefix/postfix
+  `++`/`--`. For example, `v[0 : 3] = 5` changes `0xba` to `0xb5`.
+  Writes truncate the converted RHS to the
+  range width and preserve all other bits; an assignment expression returns the
+  truncated range value. Compound assignments operate on the extracted value.
+  The target address and bounds evaluate once before the RHS. The final merge
+  preserves changes the RHS made outside the range. Const objects and temporaries
+  are read-only. Ranges have no address, so `&v[0 : 3]` is invalid; chained extractions
+  remain readable but cannot be assignment targets.
+  Arrays, pointers, structs and functions are rejected;
+  an array element may be extracted, e.g. `values[i][0 : 5]`.
+  Integer bound expressions must satisfy `0 <= low <= high < sizeof(n)*8`;
+  invalid constant bounds are diagnosed, and runtime bounds must obey the same
+  contract. Source and bounds evaluate once, left to right. Extraction uses
+  logical shifts and masks, including full-width ranges without a shift by 32.
+  Constant bounds use a precomputed mask. `float32` extraction reinterprets its
+  IEEE-754 bits, returning a `float32` with the extracted bit pattern, without
+  numeric conversion. Ordinary array/pointer `n[index]` is unchanged.
+  `n[:]` is shorthand for `n[0 : sizeof(n)*8-1]`, with identical reads, writes,
+  compound assignments, and updates. Arrays and pointers still cannot be sliced.
+- `a @ b @ c` concatenates bits with the leftmost operand highest and the rightmost
+  lowest. Its result is always `uint32`; excess high bits are truncated. For example,
+  `0b101 @ 0b11` is `0b10111` (23), and `v[0:3] @ v[4:7]` swaps two nibbles.
+  Variables and other runtime values require explicit ranges (`v[:]` includes all
+  bits). Integer constants and integer constant expressions contribute the smallest
+  unsigned width that holds their 32-bit pattern: zero contributes one bit, negative
+  constants contribute 32 bits, and leading zeros in literal spelling do not pad.
+  Use an explicit range to pad a constant, e.g. `1 @ 0[0:7]` is `0x100`.
+  Nested concatenations retain their packed width, capped at 32; parentheses do not
+  introduce padding. Runtime range bounds are supported and evaluated once along
+  with their source, left to right. Valid bounds follow the bit-extraction contract.
+  `@` is left-associative, binds tighter than shifts and looser than addition, and
+  produces a nonassignable value. Normal casts and assignment conversions apply to
+  the result, e.g. `uint8 low = a[:] @ b[:]` retains the low eight bits. Unsliced
+  float constants are not integer patterns; float bit ranges concatenate raw bits.
 - `sizeof(type)` and `sizeof expression` produce a `uint32` constant byte count
   using target storage layout, including packed structs and 4-byte pointers and
   named `funcptr` types. Type operands use TKYC syntax, e.g. `sizeof(int[3])`.
@@ -380,6 +426,12 @@ preserved. See [value liveness](docs/assembly-lowering.md#value-liveness-and-exp
 At `-O1`, eligible scalar SSA values can use persistent registers, phi values are
 coalesced with their inputs, and ordinary temporary stack slots can share storage
 when their live ranges do not overlap. `-O0` retains the previous allocation policy.
+O1 also captures eligible typed inline-assembly outputs, coalesces canonical
+integer copies, rotates simple loops with zero-trip guards, and hoists loads only
+after a bounded distinct-object proof. Balanced compiler-only leaf functions can
+use compact bulk-save frames. The [optimization review implementation and
+measurements](reports/o1-review/README.md) lists the changes, safety fallbacks,
+regression commands and comparisons against saved compiler iterations.
 This is the project's TKYC grammar and 32-bit TKY ABI, with C/GCC-style scalar
 semantics where applicable, rather than an implementation of every GCC C extension.
 Normal compilation assembles the generated translation into flat `.tky` bytecode;

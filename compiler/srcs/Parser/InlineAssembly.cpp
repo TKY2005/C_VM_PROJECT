@@ -272,6 +272,15 @@ struct Analyzer {
                     (operands[0].width != 4 || (operands[1].width && operands[1].width != 4)))
                     fail("floating-point instructions require 32-bit operands");
                 InlineAssemblyLine line; line.location = location; line.opcode = op;
+                for (const auto& value : operands) for (const auto& part : value.parts)
+                    if (part.text == "bp" || part.text == "sp") line.frameAccess = true;
+                if (op == "mov" && operands.size() == 2 && operands[0].memory && operands[1].reg &&
+                    operands[0].parts.size() == 3 && !operands[0].parts[1].symbol.empty()) {
+                    line.outputObject = operands[0].parts[1].symbol;
+                    line.outputRegister = operands[1].registerName;
+                    line.outputBytes = operands[1].width;
+                    line.outputStorageBytes = operands[0].width;
+                }
                 if (!operands.empty()) {
                     line.writesSP = writes && operands[0].registerName == "sp";
                     if (op == "push" || op == "pop") line.stackRegister = operands[0].registerName;

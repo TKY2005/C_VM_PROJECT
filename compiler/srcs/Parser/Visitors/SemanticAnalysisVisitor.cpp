@@ -494,6 +494,52 @@ std::any SemanticAnalysisVisitor::visit(Expression& e, CompilerContext& c) {
         } else if (e.text == "!") { if (!c.scalar(a.type)) error("logical not requires a scalar"); e.type = word(); }
         else if (e.text == "~") { if (!c.integer(a.type)) error("bitwise not requires an integer"); e.type = common(a.type, word()); }
         else { if (!c.numeric(a.type)) error("unary arithmetic requires a number"); e.type = common(a.type, word()); }
+    } else if (e.kind == K::BitExtract) {
+        e.type = a.type.unqualified();
+        if (e.operands.size() == 1) {
+            // Expand [:] after the source type is known, retaining normal range
+            // checks, write semantics, and one-time runtime operand evaluation.
+            const auto width = c.numeric(a.type) ? c.sizeOf(a.type, e.token) * 8 : 1;
+            for (auto bound : {0u, width - 1}) {
+                auto literal = std::make_unique<Expression>(); literal->kind = K::Integer;
+                literal->token = e.token; literal->scope = e.scope;
+                literal->text = std::to_string(bound); literal->type = word();
+                e.operands.push_back(std::move(literal));
+            }
+        }
+        // A range is writable like a bit-field, but never has a byte address.
+        e.writable = c.numeric(a.type) && a.addressable && a.writable;
+        if (!c.numeric(a.type)) error("bit extraction requires a primitive value (not an array, pointer, struct, or function)");
+        // Function designators share the name of their return type in the AST.
+        if (a.kind == K::Name && a.symbol && c.symbols[a.symbol].kind == Symbol::Kind::Function)
+            error("bit extraction requires a primitive value, not a function");
+        if (!c.integer(e.operands[1]->type) || !c.integer(e.operands[2]->type))
+            error("bit extraction bounds must be integers");
+        if (c.numeric(a.type)) {
+            const auto bits = c.sizeOf(a.type, e.token) * 8;
+            auto low = c.constant(*e.operands[1]), high = c.constant(*e.operands[2]);
+            if ((low && (*low < 0 || uint64_t(*low) >= bits)) ||
+                (high && (*high < 0 || uint64_t(*high) >= bits)))
+                error("bit extraction bounds must be within 0.." + std::to_string(bits - 1));
+            if (low && high && *low > *high) error("bit extraction lower bound must not exceed higher bound");
+            if (low && high && *low >= 0 && *high >= *low && uint64_t(*high) < bits)
+                e.bitWidth = uint32_t(*high - *low + 1);
+        }
+    } else if (e.kind == K::BitConcat) {
+        e.type.name = "uint32";
+        for (auto& operand : e.operands) {
+            if (operand->kind == K::BitExtract || operand->kind == K::BitConcat) continue;
+            auto constant = c.integer(operand->type) ? c.constant(*operand) : std::optional<int64_t>{};
+            if (!constant) {
+                error("bit concatenation operands require an explicit bit range or an integer constant");
+                continue;
+            }
+            uint32_t bits = uint32_t(*constant), width = 1;
+            while (bits >>= 1) ++width;
+            operand->bitWidth = width;
+        }
+        if (e.operands[0]->bitWidth && e.operands[1]->bitWidth)
+            e.bitWidth = std::min(32u, *e.operands[0]->bitWidth + *e.operands[1]->bitWidth);
     } else if (e.kind == K::Index) {
         if (a.type.kind != Type::Kind::Array && a.type.kind != Type::Kind::Pointer) error("index requires an array or pointer");
         else { e.type = *a.type.element; c.sizeOf(e.type, e.token); e.addressable = true; e.writable = !e.type.isConst && (a.type.kind == Type::Kind::Pointer || a.writable); }
@@ -518,7 +564,7 @@ std::any SemanticAnalysisVisitor::visit(Expression& e, CompilerContext& c) {
     } else if (e.kind == K::Assignment) {
         auto& b = *e.operands[1]; e.type = a.type.unqualified();
         if (!a.writable || c.containsConst(a.type) || a.type.kind == Type::Kind::Array) error("assignment requires a writable non-array target");
-        bool stringStore = e.text == "=" && isChar(a.type) && b.kind == K::String;
+        bool stringStore = e.text == "=" && a.kind != K::BitExtract && isChar(a.type) && b.kind == K::String;
         if (e.text == "=") { if (!stringStore && !c.compatible(a.type, b.type)) error("assignment has incompatible types"); }
         else if ((e.text == "+=" || e.text == "-=") && a.type.kind == Type::Kind::Pointer && c.integer(b.type)) c.sizeOf(*a.type.element, e.token);
         else {

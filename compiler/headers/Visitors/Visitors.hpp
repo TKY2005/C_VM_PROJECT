@@ -7,6 +7,7 @@
 #include<Backend/FrameLayout.hpp>
 #include<map>
 #include<set>
+#include<utility>
 
 namespace tky {
 struct Signature {
@@ -127,6 +128,19 @@ class IRGeneratorVisitor : public NodeVisitor {
     void branch(const std::string&, const std::string&, const std::string&, const Token&);
     std::string value(Expression&, CompilerContext&);
     std::string address(Expression&, CompilerContext&);
+    struct BitTarget {
+        std::string pointer, low, mask, positionedMask;
+        Type type;
+        bool fullWidth = false;
+    };
+    BitTarget bitTarget(Expression&, CompilerContext&);
+    std::string bitConvert(std::string, const Type&, const Type&, const Token&);
+    using BitValue = std::pair<std::string, std::string>; // Value and logical width.
+    BitValue bitExtraction(Expression&, CompilerContext&, bool raw = false);
+    BitValue concatOperand(Expression&, CompilerContext&, bool widthNeeded);
+    BitValue concatenate(Expression&, CompilerContext&, bool widthNeeded);
+    std::string extractBits(const BitTarget&, std::string, const Token&);
+    std::string storeBits(const BitTarget&, std::string, const Token&, std::string current = {});
     std::string literal(Expression&, CompilerContext&);
     std::string convert(std::string, const Type&, const Type&, const Token&);
     void initialize(const std::string&, const Type&, Expression&, CompilerContext&);

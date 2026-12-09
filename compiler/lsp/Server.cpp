@@ -272,7 +272,7 @@ public:
                             {"hoverProvider", true}, {"definitionProvider", true}, {"documentSymbolProvider", true},
                             {"completionProvider", {{"triggerCharacters", Json::array({"."})}, {"resolveProvider", false}}},
                             {"signatureHelpProvider", {{"triggerCharacters", Json::array({"(", ","})}, {"retriggerCharacters", Json::array({")"})}}}}},
-                        {"serverInfo", {{"name", "tkyc-lsp"}, {"version", "0.2.0"}}}}}}); continue;
+                        {"serverInfo", {{"name", "tkyc-lsp"}, {"version", "0.4.0"}}}}}}); continue;
                 }
                 if (!initialized || shutdown) { if (hasId) failure(id, !initialized ? -32002 : -32600, !initialized ? "Server not initialized" : "Server has shut down"); continue; }
                 if (method == "shutdown") {
@@ -317,7 +317,7 @@ public:
 
 int main(int argc, char** argv) {
     if (argc > 1) {
-        if (argc == 2 && std::string(argv[1]) == "--version") { std::cout << "tkyc-lsp 0.2.0\n"; return 0; }
+        if (argc == 2 && std::string(argv[1]) == "--version") { std::cout << "tkyc-lsp 0.4.0\n"; return 0; }
         if (argc == 2 && std::string(argv[1]) == "--help") {
             std::cout << "Usage: tkyc-lsp [--stdio|--version|--help]\nLSP over stdin/stdout; full document synchronization and UTF-16 positions.\n"; return 0;
         }

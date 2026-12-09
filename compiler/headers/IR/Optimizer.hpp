@@ -21,6 +21,15 @@ struct IRLiveness {
     std::map<std::string, std::set<std::string>> interference;
     explicit IRLiveness(const IRFunction&);
 };
+// Conservative bit-pattern intervals. Unknown or wrapping operations keep the
+// complete target range; a high bound below 2^31 proves a nonnegative int32.
+struct IRIntegerRanges {
+    using Range = std::pair<uint32_t, uint32_t>;
+    std::map<std::string, Range> values;
+    explicit IRIntegerRanges(const IRFunction&);
+    Range get(const std::string&) const;
+    bool nonnegative(const std::string& value) const { return get(value).second <= INT32_MAX; }
+};
 class OptimizationPass {
 public:
     bool verify(CompilerContext&) const;

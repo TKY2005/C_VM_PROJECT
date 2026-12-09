@@ -21,10 +21,12 @@ class FrameBuilder {
     uint64_t cursor = 0;
     std::set<std::string> parameterCopies;
     bool bindIncomingParameters;
+    bool useBulkRegisterSaves;
+    bool compactSafeBulkFrames;
     const std::set<std::string>* materializedValues;
     FrameBuilder(CompilerContext& context, const IRFunction& function, bool bindIncomingParameters,
-                 const std::set<std::string>* materializedValues) :
-        context(context), function(function), bindIncomingParameters(bindIncomingParameters), materializedValues(materializedValues) {
+                 const std::set<std::string>* materializedValues, bool bulkSaves, bool compactSaves) :
+        context(context), function(function), bindIncomingParameters(bindIncomingParameters), useBulkRegisterSaves(bulkSaves), compactSafeBulkFrames(compactSaves), materializedValues(materializedValues) {
         frame.functionName = function.name; frame.epilogueLabel = function.name + ".epilogue";
         frame.mode = function.mode;
     }
@@ -124,8 +126,15 @@ class FrameBuilder {
                 fail(function.location, "invalid working register: " + reg);
             unique.insert(reg);
         }
-        for (const auto& reg : workingRegisters) if (reg != "eax" && unique.count(reg)) {
-            cursor += 4; frame.savedRegisters.push_back({reg, -int32_t(cursor)});
+        size_t count = 0; for (const auto& reg : unique) count += reg != "eax";
+        frame.bulkRegisterSave = useBulkRegisterSaves && count > 3;
+        frame.compactBulkSave = frame.bulkRegisterSave && compactSafeBulkFrames;
+        for (const auto& b : function.blocks) for (const auto& i : b.instructions)
+            if (i.opcode == "asm" || i.opcode == "asm_exit" || i.opcode == "call" || i.opcode == "call_raw") frame.compactBulkSave = false;
+        if (frame.bulkRegisterSave) cursor = frame.compactBulkSave ? FrameLayout::bulkRegisterBytes : FrameLayout::bulkSaveBytes;
+        for (size_t k = 1; k < workingRegisters.size(); ++k) if (unique.count(workingRegisters[k])) {
+            if (!frame.bulkRegisterSave) cursor += 4;
+            frame.savedRegisters.push_back({workingRegisters[k], -int32_t(frame.bulkRegisterSave ? 4 * (k + 1) : cursor)});
         }
         frame.savedRegisterBytes = uint32_t(cursor);
     }
@@ -281,6 +290,9 @@ void FrameLayout::print(std::ostream& out) const {
     else if (mode == FunctionMode::Freestanding)
         out << "  __freestanding: manual frame and exit; __frame_bytes=" << allocationBytes << "; canonical bp+0 saved-bp; bp+4 return-address\n";
     else out << "  bp+0 saved-bp; bp+4 return-address; epilogue=" << epilogueLabel << '\n';
+    if (bulkRegisterSave)
+        out << "  bulk-save pshall/popall: 44 register bytes; " << (compactBulkSave ? "balanced leaf; " : "saved-sp bp-48; ")
+            << "return-eax bp-4; segments bp-36/-40/-44\n";
     out << "  return " << result.type.str();
     if (result.kind == ReturnKind::Register) out << " in " << result.registerName << " extension=" << argumentExtensionName(result.extension);
     if (result.kind == ReturnKind::Indirect) out << " via pointer at bp+" << *result.bufferPointerOffset;
@@ -326,7 +338,7 @@ bool FrameLayoutPass::run(CompilerContext& context, const FrameLayoutOptions& op
             auto found = options.usedWorkingRegisters.find(function.name);
             auto values = options.materializedValues.find(function.name);
             auto frame = FrameBuilder(context, function, options.bindIncomingParameters,
-                values == options.materializedValues.end() ? nullptr : &values->second).build(
+                values == options.materializedValues.end() ? nullptr : &values->second, options.useBulkRegisterSaves, options.compactSafeBulkFrames).build(
                 found == options.usedWorkingRegisters.end() ? options.defaultWorkingRegisters : found->second);
             layouts.emplace(function.name, std::move(frame));
         } catch (const FrameFailure&) { /* Keep checking independent functions. */ }

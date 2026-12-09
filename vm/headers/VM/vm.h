@@ -6,11 +6,12 @@
 #include<utils/tky_hashmap.h>
 #include<VM/vm_interrupts.h>
 #include<VM/vm_display.h>
+#include<VM/disks.h>
 
 #include<stdint.h>
 #include<pthread.h>
 
-#define VM_VER "3.0.0b"
+#define VM_VER "3.5.5b"
 
 // ERRORS: < 0
 #define FILE_NOT_OPEN -1
@@ -32,6 +33,7 @@ extern bool ui_mode;
 extern uint32_t vm_entry;
 extern tky_hashmap* vm_settings;
 extern interrupt_controller vm_ic;
+extern dc_thread* vm_dc;
 extern pthread_t* timer_thread;
 extern vm_display* display;
 extern display_arg display_arguments;
@@ -44,6 +46,9 @@ int vm_load_binary_file(RAM* target, const char* filepath, uint32_t load_addr);
 int vm_runp(CPU* cpu, memory* mem, uint32_t entry);
 int vm_runf(CPU* cpu, memory* mem, const char* filepath);
 int vm_boot_sequence(CPU* cpu, memory* mem);
+int vm_reset_sequence(CPU* cpu, memory* mem);
+void vm_request_reset(void);
+bool vm_reset_pending(void);
 
 
 void vm_shutdown();

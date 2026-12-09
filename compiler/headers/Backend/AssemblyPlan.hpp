@@ -24,6 +24,9 @@ class AssemblyText {
     std::string render(const FrameLayout& frame) const;
     std::string literal() const;
     std::set<std::string> frameReferences() const;
+    // Cost only: substitute fixed-width frame operands without resolving layout.
+    // This never supplies clobber information or changes emitted assembly.
+    size_t encodedSizeEstimate() const;
     AssemblyText& operator+=(const AssemblyText& other);
     friend AssemblyText operator+(AssemblyText left, const AssemblyText& right) { return left += right; }
 };

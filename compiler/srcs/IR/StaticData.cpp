@@ -175,6 +175,22 @@ struct Builder {
             if (e.type.kind == Type::Kind::Array) { pointer->type = e.type; return pointer; }
             return load(*pointer, e.type, e.token);
         }
+        if (e.kind == K::BitConcat && e.operands[0]->bitWidth && e.operands[1]->bitWidth) {
+            auto left = eval(*e.operands[0]), right = eval(*e.operands[1]);
+            if (!left || !right || !left->symbol.empty() || !right->symbol.empty()) return {};
+            const auto width = *e.operands[1]->bitWidth;
+            const auto mask = uint32_t((uint64_t(1) << width) - 1);
+            const auto leftMask = uint32_t((uint64_t(1) << *e.operands[0]->bitWidth) - 1);
+            return Constant{(width == 32 ? 0u : (left->bits & leftMask) << width) | (right->bits & mask), e.type, {}};
+        }
+        if (e.kind == K::BitExtract) {
+            auto source = eval(*e.operands[0]), low = eval(*e.operands[1]), high = eval(*e.operands[2]);
+            if (!source || !low || !high || !source->symbol.empty() || !low->symbol.empty() || !high->symbol.empty()) return {};
+            const auto bits = c.sizeOf(e.type, e.token) * 8;
+            if (low->bits > high->bits || high->bits >= bits) return {};
+            auto mask = uint32_t((uint64_t(1) << (high->bits - low->bits + 1)) - 1);
+            return Constant{normalize((source->bits >> low->bits) & mask, e.type), e.type, {}};
+        }
         if (e.kind == K::Cast) { auto v = eval(*e.operands[0]); return v ? convert(*v, e.type) : std::optional<Constant>{}; }
         if (e.kind == K::Unary && e.text == "&") { auto v = address(*e.operands[0]); if (v) v->type = e.type; return v; }
         if (e.kind == K::Unary) {

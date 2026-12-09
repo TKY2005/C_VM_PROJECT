@@ -16,7 +16,7 @@
 #define BIOS_PRINTF_LIMIT 256
 // The display controller exposes Raylib's low keycode byte, with distinct
 // modifier tokens so Shift/Control cannot collide with printable letters.
-#define KEY_ENTER 0x0A
+#define KEY_ENTER 0x01
 #define KEY_BACKSPACE 0x03
 #define KEY_RIGHT 0x06
 #define KEY_LEFT 0x07
@@ -28,7 +28,7 @@
 
 #define COLOR_WHITE	0xffffffff
 #define COLOR_RED 	0xff0000ff
-#define COLOR_GREEN 	0x00ff00ff
+#define COLOR_GREEN 0x00ff00ff
 #define COLOR_BLUE	0x0000ffff
 #define COLOR_BLACK	0x00000000
 
@@ -38,8 +38,33 @@
 #define MUTABLE_DATA_BASE 0x00
 #define NULL 0x00
 
-#define HEAPSIZE 5120
-#define CHUNKSIZE 64
+#define DISK_INTERRUPT_PORT                 0x30
+#define DISK_DATA_PORT                      0x31
+#define DISK_LBA_PORT                       0x32
+#define DISK_OPER_PORT                      0x33
+#define DISK_STATUS_PORT                    0x34
+#define DISK_ACTIVE_PORT                    0x35
+
+#define DC_STATUS_IDLE                      0x01
+#define DC_STATUS_BUSY                      0x02
+#define DC_STATUS_INACTIVE                  0x03
+
+#define DISK_OPER_READ                      0x01
+#define DISK_OPER_WRITE                     0x02
+#define DISK_INTERRUPT_DATA_READY           0x01
+#define DISK_INTERRUPT_WRITE_READY          0x02
+#define DISK_INTERRUPT_OPERATION_COMPLETE   0x03
+#define DISK_INTERRUPT_OPERATION_FAILED     0x04
+#define DISK_INTERRUPT_OPERATION_UNKNOWN    0x05
+#define DISK_INTERRUPT_READ_PARTIAL         0x06
+#define DISK_INTERRUPT_WRITE_PARTIAL        0x07
+
+#define BIOS_DISK_BLOCKING                  0
+#define BIOS_DISK_NONBLOCKING               1
+#define BIOS_DISK_OK                        0
+#define BIOS_DISK_FAILED                    1
+#define BIOS_DISK_BUSY                      2
+#define BIOS_DISK_INVALID                   3
 
 __asm {
 	cli
@@ -56,14 +81,25 @@ void bios_entry() {
 		mov	    al, IC_CMD_PORT
 		outp	al, 3
         inp     t, TIMER_INTERVAL_PORT
+        mov     al, 0x22
+        outp    al, 0
 		pop	eax
 	}
     *timer_interval = t;
+    *timer_ticks = 0;
+    *cursorX = 0;
+    *cursorY = 0;
     *kb_read = 0;
     *kb_write = 0;
     *bprintf_foreground = COLOR_WHITE;
     *bprintf_background = COLOR_BLACK;
     *bprintf_color_initialized = 1;
+    *disk_buffer_ptr = NULL;
+    *disk_buffer_index = 0;
+    *disk_transfer_words = 0;
+    *disk_command = 0;
+    *disk_result = BIOS_DISK_OK;
+    *disk_active = 0;
 	__asm {
 		pshall
 	}
@@ -96,6 +132,33 @@ int bios_finish() {
 }
 
 [SECTION "BIOS_HELPERS"]
+
+__freestanding int disk_read(uint8 did, uint16 sector_count, uint32 LBA, uint8* dest) {
+    __asm {
+        push bp
+        mov bp, sp
+        sub sp, __frame_bytes
+    }
+    
+    uint32 oper = sector_count[:] @ did[:] @ DISK_OPER_READ[0 : 7];
+    int result;
+    __asm {
+        mov si, dest
+        mov edx, LBA
+        mov eex, oper
+        mov ah, 0
+        mov al, 0
+        int 0x2
+        mov result, edx
+    }
+
+    __asm {
+        mov eax, edx
+        mov sp, bp
+        pop bp
+        ret
+    }
+}
 
 __freestanding uint32 io_read(uint8 port) {
     __asm {
@@ -207,10 +270,11 @@ void drawchar(const char c, uint32 x, uint32 y, uint32 foreground, uint32 backgr
 
 			xcord = x + c;
 			ycord = y + r;
-			int pixel_val = ( bits >> (7 - c) ) & 1;
+			int pixel_val = bits & 0x80;
 
 			if (pixel_val) setpix(xcord, ycord, foreground);
 			else setpix(xcord, ycord, background);
+            bits = bits << 1;
 		}
 	}
 }
@@ -895,10 +959,163 @@ void*[] io_table = {chrin, bios_print, bios_println, scrdim, strin};
 
 // ---------- BIOS DISK SERVICES ---------- //
 
-// leave empty for now.
-__interrupt void BIOS_DISK() {
-	return;
+// INT 0x02 services (AH): 0=submit, 1=status, 2=wait, 3=active-disk count.
+// Submit: SI=RAM buffer, EDX=LBA, EEX=count[31:16]|disk[15:8]|operation[7:0].
+// AL=0 blocks until completion; AL=1 returns immediately. One request at a time;
+// an overlapping submit returns BUSY without changing the outstanding request.
+// Submit/status/wait return EDX=OK(0), FAILED(1), BUSY(2), INVALID(3), and
+// ECX=words transferred. Other saved registers, including EAX/SI/EEX, survive.
+// A non-blocking caller must keep interrupts enabled and its buffer alive until
+// status/wait reports completion. AH=3 returns the active-disk count in EDX.
+__interrupt void BIOS_DISK_SERVICES() {
+    __asm {
+        pshall
+    }
+    bios_reg* regs;
+    __asm {
+        mov regs, sp
+    }
+    uint8 service = (regs.eax >> 8) & 255;
+    if (service < 4) disk_table[service](regs);
+    else {
+        regs.edx = BIOS_DISK_INVALID;
+        regs.ecx = 0;
+    }
+    __asm {
+        cli
+        popall
+    }
+    return;
 }
+
+void dskissue(bios_reg* regs) {
+    // Hardware entry masks interrupts. Publish all RAM state and LBA before
+    // writing the operation port; its low byte starts the worker immediately.
+    if (*disk_active || io_read(DISK_STATUS_PORT) == DC_STATUS_BUSY ||
+        io_read(DISK_OPER_PORT) != 0) {
+        regs.edx = BIOS_DISK_BUSY;
+        regs.ecx = *disk_buffer_index;
+        return;
+    }
+    uint32 oper = regs.eex;
+    uint32 lba = regs.edx;
+    uint32 count = oper >> 16;
+    uint8 operation = oper & 255;
+    uint8 mode = regs.eax & 255;
+    if ((operation != DISK_OPER_READ && operation != DISK_OPER_WRITE) ||
+        count == 0 || mode > BIOS_DISK_NONBLOCKING || regs.si == NULL ||
+        regs.si > 0xffffffff - (count << 9) || lba > 0xffffffff - (count - 1)) {
+        regs.edx = BIOS_DISK_INVALID;
+        regs.ecx = 0;
+        return;
+    }
+    *disk_buffer_ptr = regs.si;
+    *disk_buffer_index = 0;
+    *disk_transfer_words = count << 8;
+    *disk_command = oper;
+    *disk_result = BIOS_DISK_BUSY;
+    *disk_active = 1;
+    io_write(DISK_LBA_PORT, lba);
+    io_write(DISK_OPER_PORT, oper);
+    if (mode == BIOS_DISK_BLOCKING) dskwait(regs);
+    else dskstat(regs);
+    return;
+}
+
+void dskstat(bios_reg* regs) {
+    regs.edx = *disk_result;
+    if (*disk_active) regs.edx = BIOS_DISK_BUSY;
+    regs.ecx = *disk_buffer_index;
+    return;
+}
+
+void dskwait(bios_reg* regs) {
+    // Like keyboard_read, enable interrupts and poll instead of using HLT:
+    // a completion arriving just before HLT would otherwise be missed.
+    __asm sli
+    while (*disk_active) ;
+    __asm cli
+    dskstat(regs);
+    return;
+}
+
+void dskactive(bios_reg* regs) {
+    regs.edx = io_read(DISK_ACTIVE_PORT);
+    return;
+}
+
+// INT 0x0A handles controller reasons, never the interrupted program's AH.
+// It updates persistent RAM state, not the interrupted program's registers.
+__interrupt void BIOS_DISK() {
+    __asm {
+        pshall
+    }
+    uint8 code = io_read(DISK_INTERRUPT_PORT);
+    if (*disk_active) {
+        if (code == DISK_INTERRUPT_DATA_READY) dskread();
+        else if (code == DISK_INTERRUPT_WRITE_READY) dskwrite();
+        else if (code == DISK_INTERRUPT_OPERATION_COMPLETE) opercomplete();
+        else if (code == DISK_INTERRUPT_OPERATION_UNKNOWN) {
+            *disk_result = BIOS_DISK_INVALID;
+            *disk_active = 0;
+        }
+        else if (code == DISK_INTERRUPT_OPERATION_FAILED ||
+                 code == DISK_INTERRUPT_READ_PARTIAL ||
+                 code == DISK_INTERRUPT_WRITE_PARTIAL) operfailed();
+    }
+    // Ack data, completion and failure notifications, even a stray idle IRQ.
+    io_write(DISK_INTERRUPT_PORT, 0);
+    __asm {
+        popall
+    }
+    return;
+}
+
+void dskread() {
+    if ((*disk_command & 255) != DISK_OPER_READ ||
+        *disk_buffer_index >= *disk_transfer_words) {
+        *disk_result = BIOS_DISK_FAILED;
+        return;
+    }
+    // Disk words carry the first byte in the low lane. Explicit byte stores
+    // preserve the raw sector bytes despite the VM's big-endian RAM words.
+    uint16 word = io_read(DISK_DATA_PORT);
+    uint8* buffer = *disk_buffer_ptr;
+    uint32 offset = *disk_buffer_index << 1;
+    buffer[offset] = word & 255;
+    buffer[offset + 1] = word >> 8;
+    *disk_buffer_index += 1;
+    return;
+}
+
+void dskwrite() {
+    if ((*disk_command & 255) != DISK_OPER_WRITE ||
+        *disk_buffer_index >= *disk_transfer_words) {
+        *disk_result = BIOS_DISK_FAILED;
+        return;
+    }
+    uint8* buffer = *disk_buffer_ptr;
+    uint32 offset = *disk_buffer_index << 1;
+    uint16 word = (uint32)buffer[offset] | ((uint32)buffer[offset + 1] << 8);
+    io_write(DISK_DATA_PORT, word);
+    *disk_buffer_index += 1;
+    return;
+}
+
+void opercomplete() {
+    if (*disk_buffer_index == *disk_transfer_words && *disk_result == BIOS_DISK_BUSY)
+        *disk_result = BIOS_DISK_OK;
+    else *disk_result = BIOS_DISK_FAILED;
+    *disk_active = 0;
+    return;
+}
+void operfailed() {
+    *disk_result = BIOS_DISK_FAILED;
+    *disk_active = 0;
+    return;
+}
+
+void*[] disk_table = {dskissue, dskstat, dskwait, dskactive};
 
 // ---------- BIOS TIMING SERVICES ---------- //
 
@@ -1049,6 +1266,13 @@ uint32* bprintf_foreground = (uint32)timer_interval + sizeof(uint32);
 uint32* bprintf_background = (uint32)bprintf_foreground + sizeof(uint32);
 uint8* bprintf_color_initialized = (uint32)bprintf_background + sizeof(uint32);
 
+uint8** disk_buffer_ptr = (uint32) bprintf_color_initialized + sizeof(uint8);
+uint32* disk_buffer_index = (uint32) disk_buffer_ptr + sizeof(uint8**);
+uint32* disk_transfer_words = (uint32) disk_buffer_index + sizeof(uint32);
+uint32* disk_command = (uint32) disk_transfer_words + sizeof(uint32);
+uint32* disk_result = (uint32) disk_command + sizeof(uint32);
+uint8* disk_active = (uint32) disk_result + sizeof(uint32);
+
 [SECTION "BIOS_DATA"]
 
 const void* bootloader = BOOTLOADER_ADDR;
@@ -1061,7 +1285,7 @@ const uint32 stack_len = 0x800;
 const void*[256] interruptv_table = {
 	BIOS_EXCEPTIONS, // 0x00 BIOS EXCEPTIONS
 	BIOS_IO, // 0x01 BIOS IO SERVICES
-	BIOS_DISK, // 0x02 BIOS DISK SERVICES
+	BIOS_DISK_SERVICES, // 0x02 BIOS DISK SERVICES
 	BIOS_TIMING, // 0x03 => BIOS TIMING SERVICES
 	0, // 0x04
 	0, // 0x05
@@ -1069,7 +1293,7 @@ const void*[256] interruptv_table = {
 	0, // 0x07
 	0, // 0x08
 	0, // 0x09
-	0, // 0x0A
+	BIOS_DISK, // 0x0A BIOS DISK ISR
 	0, // 0x0B
 	0, // 0x0C
 	0, // 0x0D

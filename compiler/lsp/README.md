@@ -74,6 +74,21 @@ Operands retain type/name/member navigation. The operator itself has no
 go-to-definition target. Macro hovers retain the original macro span, and invalid
 or incomplete expressions show the operator contract without an invented value.
 
+Bit extraction `n[low : high]` uses the shared compiler parser and semantic
+checks. Hover over the bracket range shows the source primitive result type and
+inclusive-bound contract; operand and bound names retain hover and navigation.
+Writable ranges accept simple/compound assignment and prefix/postfix updates;
+hover explains truncation and preservation of surrounding bits. Const sources,
+temporary values, and address-of on a range receive compiler diagnostics.
+The whole-value form `n[:]` uses the same type and write rules. Concatenation `@`
+has operator hover explaining its `uint32` result, minimum integer-constant widths,
+explicit variable ranges, and low-32-bit truncation. Diagnostics, operand navigation,
+completion, and signature help use the shared compiler semantics, including dynamic
+range bounds and incomplete concatenation expressions.
+Completion and signature help also work inside range bounds, including incomplete
+expressions. Arrays, pointers, structs, functions and invalid constant bounds
+receive the same diagnostics as the compiler.
+
 The existing parser recovers at statement/declaration boundaries. Recovered
 declarations can still appear in the outline. A syntax error prevents semantic
 analysis, so unresolved references return no hover or definition rather than

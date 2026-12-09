@@ -8,6 +8,7 @@ namespace tky {
 namespace {
 using K = Expression::Kind;
 Type word() { Type type; type.name = "int32"; return type; }
+Type bitWord() { Type type; type.name = "uint32"; return type; }
 bool isVoid(const Type& type) { return type.kind == Type::Kind::Value && type.name == "void"; }
 bool hasDefaults(const Type& type, CompilerContext& c) {
     if (type.kind == Type::Kind::Array) return hasDefaults(*type.element, c);
@@ -48,6 +49,114 @@ std::string IRGeneratorVisitor::convert(std::string value, const Type& from, con
     Type source = decay(from), target = decay(to);
     if (source.str(false) == target.str(false)) return value;
     return emit("cast<" + source.str(false) + ">", target, {value}, token);
+}
+std::string IRGeneratorVisitor::bitConvert(std::string value, const Type& from, const Type& to, const Token& token) {
+    if ((from.name == "float32") != (to.name == "float32")) return emit("bitcast", to, {value}, token);
+    return convert(value, from, to, token);
+}
+IRGeneratorVisitor::BitValue IRGeneratorVisitor::bitExtraction(Expression& e, CompilerContext& c, bool raw) {
+    auto& source = *e.operands[0];
+    auto extracted = value(source, c);
+    auto low = value(*e.operands[1], c), high = value(*e.operands[2], c);
+    auto lo = c.constant(*e.operands[1]), hi = c.constant(*e.operands[2]);
+    std::string width = e.bitWidth ? std::to_string(*e.bitWidth) : "";
+    if (lo && hi && *lo == 0 && *hi == c.sizeOf(e.type, e.token) * 8 - 1 && !raw) return {extracted, width};
+    extracted = bitConvert(extracted, source.type, bitWord(), e.token);
+    low = lo ? std::to_string(*lo) : convert(low, e.operands[1]->type, bitWord(), e.token);
+    high = hi ? std::to_string(*hi) : convert(high, e.operands[2]->type, bitWord(), e.token);
+    // Width uses the captured bounds, never a second evaluation of a bound.
+    if (raw && width.empty()) {
+        width = emit("binary.-", bitWord(), {high, low}, e.token);
+        width = emit("binary.+", bitWord(), {width, "1"}, e.token);
+    }
+    if (low != "0") extracted = emit("binary.>>", bitWord(), {extracted, low}, e.token);
+    std::string mask;
+    if (hi && *hi == 31) mask = "4294967295";
+    else if (lo && hi) mask = std::to_string(uint32_t((uint64_t(1) << (*hi - *lo + 1)) - 1));
+    else {
+        auto count = raw ? emit("binary.-", bitWord(), {"32", width}, e.token) :
+            emit("binary.-", bitWord(), {"31", high}, e.token);
+        if (!raw) count = emit("binary.+", bitWord(), {count, low}, e.token);
+        mask = emit("binary.>>", bitWord(), {"4294967295", count}, e.token);
+    }
+    if (mask != "4294967295") extracted = emit("binary.&", bitWord(), {extracted, mask}, e.token);
+    return {raw ? extracted : bitConvert(extracted, bitWord(), e.type, e.token), width};
+}
+IRGeneratorVisitor::BitValue IRGeneratorVisitor::concatOperand(Expression& e, CompilerContext& c, bool widthNeeded) {
+    if (e.kind == K::BitExtract) return bitExtraction(e, c, true);
+    if (e.kind == K::BitConcat) return concatenate(e, c, widthNeeded);
+    return {convert(value(e, c), e.type, bitWord(), e.token), std::to_string(*e.bitWidth)};
+}
+IRGeneratorVisitor::BitValue IRGeneratorVisitor::concatenate(Expression& e, CompilerContext& c, bool widthNeeded) {
+    auto left = concatOperand(*e.operands[0], c, widthNeeded && !e.bitWidth);
+    auto right = concatOperand(*e.operands[1], c, true);
+    // A full-width right operand discards the left payload, but not its effects.
+    auto result = right.first;
+    if (right.second != "32") {
+        auto shifted = emit("binary.<<", bitWord(), {left.first, right.second}, e.token);
+        result = emit("binary.|", bitWord(), {shifted, right.first}, e.token);
+    }
+    std::string width;
+    if (e.bitWidth) width = std::to_string(*e.bitWidth);
+    else if (widthNeeded) {
+        if (left.second == "32" || right.second == "32") width = "32";
+        else {
+            auto total = emit("binary.+", bitWord(), {left.second, right.second}, e.token);
+            auto over = emit("compare.><uint32>", word(), {total, "32"}, e.token);
+            auto previous = function->blocks[blockIndex].label, small = label(), merge = label();
+            branch(over, merge, small, e.token);
+            start(small); jump(merge, e.token); start(merge);
+            width = emit("phi", bitWord(), {"[32, " + previous + "]", "[" + total + ", " + small + "]"}, e.token);
+        }
+    }
+    return {result, width};
+}
+IRGeneratorVisitor::BitTarget IRGeneratorVisitor::bitTarget(Expression& e, CompilerContext& c) {
+    BitTarget target;
+    target.type = e.type;
+    target.pointer = address(*e.operands[0], c);
+    // Capture the target and both bounds once, before evaluating the RHS.
+    auto low = value(*e.operands[1], c), high = value(*e.operands[2], c);
+    auto lo = c.constant(*e.operands[1]), hi = c.constant(*e.operands[2]);
+    target.low = lo ? std::to_string(*lo) : convert(low, e.operands[1]->type, bitWord(), e.token);
+    if (lo && hi) {
+        const auto mask = uint32_t((uint64_t(1) << (*hi - *lo + 1)) - 1);
+        target.mask = std::to_string(mask);
+        target.positionedMask = std::to_string(mask << *lo);
+        target.fullWidth = *lo == 0 && *hi == c.sizeOf(e.type, e.token) * 8 - 1;
+    } else {
+        high = hi ? std::to_string(*hi) : convert(high, e.operands[2]->type, bitWord(), e.token);
+        auto count = emit("binary.-", bitWord(), {"31", high}, e.token);
+        count = emit("binary.+", bitWord(), {count, target.low}, e.token);
+        target.mask = emit("binary.>>", bitWord(), {"4294967295", count}, e.token);
+        target.positionedMask = target.low == "0" ? target.mask : emit("binary.<<", bitWord(), {target.mask, target.low}, e.token);
+    }
+    return target;
+}
+std::string IRGeneratorVisitor::extractBits(const BitTarget& target, std::string current, const Token& token) {
+    if (target.fullWidth) return current;
+    current = bitConvert(current, target.type, bitWord(), token);
+    if (target.low != "0") current = emit("binary.>>", bitWord(), {current, target.low}, token);
+    if (target.mask != "4294967295") current = emit("binary.&", bitWord(), {current, target.mask}, token);
+    return bitConvert(current, bitWord(), target.type, token);
+}
+std::string IRGeneratorVisitor::storeBits(const BitTarget& target, std::string replacement, const Token& token, std::string current) {
+    if (target.fullWidth) {
+        emit("store", target.type, {replacement, target.pointer}, token, false); return replacement;
+    }
+    auto payload = bitConvert(replacement, target.type, bitWord(), token);
+    if (target.mask != "4294967295") payload = emit("binary.&", bitWord(), {payload, target.mask}, token);
+    auto positioned = target.low == "0" ? payload : emit("binary.<<", bitWord(), {payload, target.low}, token);
+    // Read after RHS effects, preserving any changes it made outside the range.
+    if (current.empty()) current = emit("load", target.type, {target.pointer}, token);
+    current = bitConvert(current, target.type, bitWord(), token);
+    auto inverse = target.positionedMask[0] == '%' ? emit("bit_not", bitWord(), {target.positionedMask}, token) :
+        std::to_string(~uint32_t(std::stoull(target.positionedMask)));
+    current = emit("binary.&", bitWord(), {current, inverse}, token);
+    current = emit("binary.|", bitWord(), {current, positioned}, token);
+    current = bitConvert(current, bitWord(), target.type, token);
+    emit("store", target.type, {current, target.pointer}, token, false);
+    return bitConvert(payload, bitWord(), target.type, token);
 }
 std::string IRGeneratorVisitor::address(Expression& e, CompilerContext& c) {
     if (e.kind == K::CompoundLiteral) return literal(e, c);
@@ -95,6 +204,8 @@ std::string IRGeneratorVisitor::value(Expression& e, CompilerContext& c) {
         if (symbol.kind == Symbol::Kind::Function || e.type.kind == Type::Kind::Array) return symbol.irName;
         return emit("load", e.type, {symbol.irName}, e.token);
     }
+    if (e.kind == K::BitExtract) return bitExtraction(e, c).first;
+    if (e.kind == K::BitConcat) return concatenate(e, c, false).first;
     if (e.kind == K::Index || e.kind == K::Member) {
         if (!e.addressable && e.kind == K::Member) {
             auto aggregate = value(*e.operands[0], c);
@@ -177,6 +288,15 @@ std::string IRGeneratorVisitor::value(Expression& e, CompilerContext& c) {
         return e.text == "+" ? v : emit(e.text == "-" ? "neg" : "bit_not", e.type, {v}, e.token);
     }
     if (e.kind == K::Update) {
+        if (e.operands[0]->kind == K::BitExtract) {
+            auto target = bitTarget(*e.operands[0], c);
+            auto current = emit("load", target.type, {target.pointer}, e.token);
+            auto old = extractBits(target, current, e.token);
+            auto updated = emit(e.text == "++" ? "add" : "sub", e.type,
+                {old, e.type.name == "float32" ? "1.0" : "1"}, e.token);
+            updated = storeBits(target, updated, e.token, current);
+            return e.postfix ? old : updated;
+        }
         auto pointer = address(*e.operands[0], c); auto old = emit("load", e.type, {pointer}, e.token);
         std::string updated;
         if (e.type.kind == Type::Kind::Pointer)
@@ -187,6 +307,21 @@ std::string IRGeneratorVisitor::value(Expression& e, CompilerContext& c) {
     }
     if (e.kind == K::Assignment) {
         auto& target = *e.operands[0]; auto& source = *e.operands[1];
+        if (target.kind == K::BitExtract) {
+            auto range = bitTarget(target, c);
+            std::string old;
+            if (e.text != "=") old = extractBits(range, emit("load", e.type, {range.pointer}, e.token), e.token);
+            auto replacement = value(source, c);
+            if (e.text != "=") {
+                auto op = e.text.substr(0, e.text.size() - 1);
+                Type operationType = arithmetic(e.type, op == "<<" || op == ">>" ? word() : source.type);
+                old = convert(old, e.type, operationType, e.token);
+                replacement = convert(replacement, source.type, operationType, e.token);
+                replacement = emit("binary." + op, operationType, {old, replacement}, e.token);
+                replacement = convert(replacement, operationType, e.type, e.token);
+            } else replacement = convert(replacement, source.type, e.type, e.token);
+            return storeBits(range, replacement, e.token);
+        }
         auto pointer = address(target, c);
         // Keep a single evaluation of side-effecting targets such as a[i++].
         std::string old;

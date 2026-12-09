@@ -1,26 +1,174 @@
 #include<stdlib.h>
 #include<stdio.h>
 #include<string.h>
+#include<errno.h>
+#include<inttypes.h>
 #include<utils/helpers.h>
 
 #include<VM/vm_shell.h>
 #include<VM/vm.h>
 #include<VM/vm_settings.h>
+#include<VM/disk_image.h>
+
+// Disk positions/counts use sN for sectors, otherwise bytes. Decimal and 0x
+// hexadecimal numbers are accepted; a leading zero does not imply octal.
+static int shell_number(const char* text, int sectors, uint64_t limit, uint64_t* value) {
+    uint64_t unit = 1;
+    if (sectors && (*text == 's' || *text == 'S')) {
+        unit = SECTOR_SIZE;
+        ++text;
+    }
+    if (*text < '0' || *text > '9') return -1;
+    int base = text[0] == '0' && (text[1] == 'x' || text[1] == 'X') ? 16 : 10;
+    char* end;
+    errno = 0;
+    unsigned long long number = strtoull(text, &end, base);
+    if (errno == ERANGE || *end != '\0' || number > limit / unit) return -1;
+    *value = (uint64_t)number * unit;
+    return 0;
+}
+
+static int shell_file_size(FILE* file, uint64_t* size) {
+    if (fseek64(file, 0, SEEK_END) != 0) return -1;
+    file_offset_t end = ftell64(file);
+    if (end < 0) return -1;
+    *size = (uint64_t)end;
+    return 0;
+}
+
+// Use the mounted stream so shell operations and the controller see each
+// other's writes. The shell runs while the CPU is stopped, but a disk command
+// may still be pending when the debugger is entered.
+static FILE* shell_open_disk(unsigned int id, int writing, int* owned) {
+    *owned = 0;
+    if (vm_dc != NULL) {
+        if (atomic_load(&vm_dc->dc->operation_register) != 0 ||
+            atomic_load(&vm_dc->dc->status_register) == DC_STATUS_BUSY) {
+            fprintf(stderr, "Disk controller is busy.\n");
+            return NULL;
+        }
+        if (vm_dc->dc->disks[id] != NULL) return vm_dc->dc->disks[id];
+    }
+    char path[32];
+    snprintf(path, sizeof(path), "disks/disk%u.img", id);
+    FILE* file = fopen(path, writing ? "r+b" : "rb");
+    if (file == NULL) fprintf(stderr, "Cannot open '%s': %s\n", path, strerror(errno));
+    else *owned = 1;
+    return file;
+}
+
+static int shell_memory_range(uint64_t address, uint64_t count) {
+    if (vm_memory.ram == NULL || address > UINT32_MAX ||
+        count > (UINT64_C(1) << 32) - address) return -1;
+    uint64_t end = address + count;
+    if (is_addr_fb((uint32_t)address)) {
+        return vm_memory.fb != NULL && vm_memory.fb->mem != NULL &&
+            end <= (uint64_t)FRAMEBUFFER_START + vm_memory.fb->size &&
+            end <= (uint64_t)FRAMEBUFFER_END + 1 ? 0 : -1;
+    }
+    if (address >= ram_size(vm_memory.ram) || end > ram_size(vm_memory.ram)) return -1;
+    if (address <= BIOS_END && end > BIOS_START) return -1;
+    if (address <= FRAMEBUFFER_END && end > FRAMEBUFFER_START) return -1;
+    return 0;
+}
+
+static void shell_disk_transfer(char** parts, size_t argc, int writing) {
+    uint64_t id, offset, count = 0, address = 0;
+    if (argc != (writing ? 4u : 5u) ||
+        shell_number(parts[1], 0, 255, &id) != 0 ||
+        shell_number(parts[2], 1, INT64_MAX, &offset) != 0 ||
+        (writing && parts[3][0] == '\0') ||
+        (!writing && (shell_number(parts[3], 1, INT64_MAX, &count) != 0 ||
+                      shell_number(parts[4], 0, UINT32_MAX, &address) != 0))) {
+        fprintf(stderr, writing ?
+            "Usage: disk_write <disk-id (0-255)> <byte-offset|sN> <file.tky>\n" :
+            "Usage: disk_read <disk-id (0-255)> <byte-offset|sN> <byte-count|sN> <address>\n");
+        return;
+    }
+    if (!writing && shell_memory_range(address, count) != 0) {
+        fprintf(stderr, "Invalid destination memory range; initialize with vm_init first.\n");
+        return;
+    }
+
+    FILE* source = NULL;
+    if (writing) {
+        source = fopen(parts[3], "rb");
+        if (source == NULL) {
+            fprintf(stderr, "Cannot open '%s': %s\n", parts[3], strerror(errno));
+            return;
+        }
+        if (shell_file_size(source, &count) != 0 || fseek64(source, 0, SEEK_SET) != 0) {
+            fprintf(stderr, "Cannot determine binary image size.\n");
+            fclose(source);
+            return;
+        }
+    }
+
+    int owned;
+    FILE* disk = shell_open_disk((unsigned int)id, writing, &owned);
+    if (disk == NULL) {
+        if (source != NULL) fclose(source);
+        return;
+    }
+    uint64_t size, transferred = 0;
+    int failed = 0;
+    clearerr(disk);
+    if (shell_file_size(disk, &size) != 0 || offset > size || count > size - offset) {
+        fprintf(stderr, "Transfer is outside the disk image.\n");
+        failed = 1;
+    }
+    else if (fseek64(disk, (file_offset_t)offset, SEEK_SET) != 0) {
+        fprintf(stderr, "Cannot seek to disk offset.\n");
+        failed = 1;
+    }
+    else {
+        uint8_t buffer[65536];
+        while (transferred < count) {
+            size_t chunk = count - transferred > sizeof(buffer) ? sizeof(buffer) :
+                           (size_t)(count - transferred);
+            size_t received = fread(buffer, 1, chunk, writing ? source : disk);
+            size_t stored = 0;
+            if (writing) stored = fwrite(buffer, 1, received, disk);
+            else if (received != 0 && mem_write_bytes(&vm_memory,
+                         (uint32_t)(address + transferred), (int)received, buffer) == MEM_WRITE_SUCCESS)
+                stored = received;
+            transferred += stored;
+            if (received != chunk || stored != received) {
+                failed = 1;
+                break;
+            }
+        }
+        if (writing && fflush(disk) != 0) failed = 1;
+        if (failed) fprintf(stderr, "Disk transfer failed after %" PRIu64 " bytes.\n", transferred);
+    }
+    if (source != NULL && fclose(source) != 0) failed = 1;
+    if (owned && fclose(disk) != 0) {
+        fprintf(stderr, "Cannot close disk image.\n");
+        failed = 1;
+    }
+    if (!failed) {
+        if (writing) printf("Wrote %" PRIu64 " bytes to disk %u at byte offset %" PRIu64 ".\n",
+                            count, (unsigned int)id, offset);
+        else printf("Read %" PRIu64 " bytes from disk %u at byte offset %" PRIu64
+                    " into 0x%08" PRIX32 ".\n", count, (unsigned int)id, offset, (uint32_t)address);
+    }
+}
 
 void vm_shell() {
     printf("======== TKY VIRTUAL MACHINE V%s ========\n", VM_VER);
-    printf("The shell is still under construction. please run with the binary file path as argument for now.\n");
-
     while (1) {
         printf(">> ");
         char command[2048] = {0};
-        fgets(command, sizeof(command), stdin);
-        strtolower(command, strlen(command));
-        command[strlen(command) - 1] = '\0';
+        if (fgets(command, sizeof(command), stdin) == NULL) {
+            if (vm_cpu != NULL) vm_shutdown();
+            break;
+        }
+        command[strcspn(command, "\r\n")] = '\0';
+        strtolower(command, strcspn(command, " \t"));
 
         if (strcmp(command, "exit") == 0){
             printf("Goodbye.\n");
-            vm_shutdown();
+            if (vm_cpu != NULL) vm_shutdown();
             break;
         }
         vm_run_shell_command(command);
@@ -44,8 +192,28 @@ void vm_debug_shell() {
 void vm_run_shell_command(char* command) {
 
     char** parts = split_string(command, ' ');
+    if (parts == NULL) return;
+    size_t argc = 0;
+    while (parts[argc] != NULL) ++argc;
+    // Normalize only the command, preserving case-sensitive host paths.
+    strtolower(parts[0], strlen(parts[0]));
 
-    if (strcmp(parts[0], "vm_init") == 0) {
+    if (strcmp(parts[0], "disk_write") == 0 || strcmp(parts[0], "disk_read") == 0) {
+        shell_disk_transfer(parts, argc, strcmp(parts[0], "disk_write") == 0);
+    }
+    else if (strcmp(parts[0], "disk_create") == 0) {
+        unsigned int id;
+        uint64_t size;
+        if (argc >= 3) strtolower(parts[2], strlen(parts[2]));
+        if (parts[1] == NULL || parts[2] == NULL || parts[3] != NULL ||
+            vm_parse_disk_args(parts[1], parts[2], &id, &size) != 0) {
+            fprintf(stderr, "Usage: disk_create <disk-id (0-255)> <size>[b|mb|gb]\n");
+        }
+        else {
+            vm_create_disk_image(id, size);
+        }
+    }
+    else if (strcmp(parts[0], "vm_init") == 0) {
         vm_settings = vm_get_settings(CONFIG_PATH);
         vm_set_settings(vm_settings, &vm_conf);
 

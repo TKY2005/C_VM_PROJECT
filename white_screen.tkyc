@@ -1,0 +1,30 @@
+[ADDRESS 0x2800]
+
+#define FB_ADDR 0xf9d10000
+
+__asm {
+	cli
+}
+
+void main() {
+	uint16 w, h;
+	__asm {
+		mov ah, 3
+		int 0x1
+
+		mov w, ax
+		mov h, bx
+	}
+	uint32 l = w * h;
+	fill_screen(l);
+}
+
+void fill_screen(uint32 l) {
+	
+	uint32 i = 0;
+	while (i < l) {
+		fb[i++] = 0xffffffff;
+	}
+}
+
+uint32* fb = FB_ADDR;

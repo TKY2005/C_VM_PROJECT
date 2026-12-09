@@ -12,6 +12,8 @@
 #define DISPLAY_INIT_SUCCESS 0
 #define DISPLAY_INIT_FAIL -1
 
+#define RESET_HOLD_DURATION 3.0
+
 #define DISP_CMD_PORT 0x22
 #define DISP_WIDTH_PORT 0x23
 #define DISP_HEIGHT_PORT 0x24
@@ -58,6 +60,7 @@ int window_close(vm_display* d);
 
 int disp_getw(vm_display* disp, uint16_t* result);
 int disp_geth(vm_display* disp, uint16_t* result);
+int disp_clear_scr(display_arg* arg);
 
 uint8_t keyboard_keycode(int key);
 int keyboard_getkey(keyboard_controller* kb, uint8_t* result);

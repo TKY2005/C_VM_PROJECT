@@ -50,11 +50,13 @@ CPU* CPU_init(union registerfile* regfile, instruction* ins_set) {
 
 void CPU_reset_state(CPU* cpu) {
     cpu->current_instruction_pc = 0;
-    free(cpu->registers);
-    free(cpu->state);
-    cpu->registers = calloc(1, sizeof(union registerfile));
-    cpu->state = calloc(1, sizeof(CPU_STATE));
-    atomic_init(&cpu->state->CPU_HALTED, 0);
+    memset(cpu->registers, 0, sizeof(*cpu->registers));
+    cpu->state->CPU_RUNNING = 0;
+    atomic_store(&cpu->state->CPU_HALTED, 0);
+    cpu->state->CPU_INTERRUPTED = 0;
+    cpu->state->CPU_INTERRUPT_LINE_ENABLE = 0;
+    cpu->state->CPU_PREVILEGED_MODE = 0;
+    atomic_store(&cpu->cycles_count, 0);
 }
 
 void CPU_destroy(CPU* cpu) {
@@ -72,7 +74,7 @@ int CPU_run(CPU* cpu, memory* mem) {
     if (clock_timer_start(vm_conf.timer_interval) == NULL) return CPU_EXEC_FAILURE;
 
 
-    while (cpu->state->CPU_RUNNING && !cpu->state->CPU_HALTED) {
+    while (cpu->state->CPU_RUNNING && !cpu->state->CPU_HALTED && !vm_reset_pending()) {
 
         uint8_t opcode = 0;
         int read = mem_read_byte(mem, cpu->registers->PC, &opcode);
@@ -106,16 +108,18 @@ int CPU_run(CPU* cpu, memory* mem) {
 
     // Eligible hardware interrupts clear CPU_HALTED in ic_interrupt_enqueue.
     // Waiting consumes no guest cycles and leaves wake eligibility to the IC.
-    if (cpu->state->CPU_HALTED) {
-        while (cpu->state->CPU_HALTED) {}
+    if (cpu->state->CPU_HALTED && !vm_reset_pending()) {
+        while (cpu->state->CPU_HALTED && !vm_reset_pending()) {}
+        if (vm_reset_pending()) goto run_finished;
         // Halted wall time must not become a CPU pacing catch-up burst.
         clock_reset();
         goto interrupt_handler;
     }
     
+    run_finished:
     clock_timer_stop(timer_thread);
     ic_reset(&vm_ic);
-    return CPU_EXEC_SUCCESS;
+    return vm_reset_pending() ? CPU_EXEC_RESET : CPU_EXEC_SUCCESS;
 }
 
 void CPU_exec_ins(CPU* cpu, memory* mem, uint8_t opcode) {
