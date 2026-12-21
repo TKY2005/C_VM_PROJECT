@@ -2,6 +2,7 @@ rwildcard = $(foreach d,$(wildcard $(1)/*),$(call rwildcard,$(d),$(2)) $(filter 
 
 EMUNAME = emu
 ASMNAME = tkasm
+LINKNAME = tkld
 
 CC = gcc
 CCCOMP = g++
@@ -17,6 +18,8 @@ LIBS = -lm -lpthread
 SRCS = $(wildcard ./*.c) -std=c11 $(VM_FILES) $(PLATFORM_FILES) $(SHARED_FILES) -I $(INCLUDE_EMU) -I $(INCLUDE_PLATFORM) -I $(INCLUDE_PLATFORM_SRC) -I $(INCLUDE_SHARED) $(LIBS)
 
 ASM_FILES = $(call rwildcard,./assembler,*.cpp) -std=c++17 -I $(INCLUDE_ASM) -I $(INCLUDE_SHARED)
+LINK_FILES = $(wildcard ./linker/*.cpp)
+LINK_FLAGS = -std=c++17 -Wall -Wextra -Wpedantic -Werror
 
 dbg_flags = -g -fno-omit-frame-pointer
 make_output = mkdir bin
@@ -172,6 +175,9 @@ COMP_ASM_DIR = $(subst \,/,$(exec_path_r))/compiler-assembler
 COMP_ASM_FILES = $(filter-out ./assembler/asm.cpp ./assembler/srcs/Disassembler.cpp,$(call rwildcard,./assembler,*.cpp))
 COMP_ASM_OBJECTS = $(patsubst ./assembler/%.cpp,$(COMP_ASM_DIR)/%.o,$(COMP_ASM_FILES))
 COMP_DRIVER_OBJECT = $(COMP_ASM_DIR)/AssemblerDriver.o
+COMP_LINKER_FILES = ./linker/Linker.cpp ./linker/Script.cpp
+COMP_LINKER_DIR = $(subst \,/,$(exec_path_r))/compiler-linker
+COMP_LINKER_OBJECTS = $(patsubst ./linker/%.cpp,$(COMP_LINKER_DIR)/%.o,$(COMP_LINKER_FILES))
 COMP_ASM_FLAGS = -std=c++17 -I ./assembler/headers -I ./shared
 
 $(COMP_ASM_DIR)/%.o: ./assembler/%.cpp | compiler_dirs
@@ -191,6 +197,16 @@ endif
 	$(CCCOMP) $(COMP_ASM_FLAGS) -I ./compiler/headers -MMD -MP -c $< -o $@
 
 -include $(COMP_ASM_OBJECTS:.o=.d) $(COMP_DRIVER_OBJECT:.o=.d)
+
+$(COMP_LINKER_DIR)/%.o: ./linker/%.cpp | compiler_dirs
+ifeq ($(OS),Windows_NT)
+	@if not exist "$(subst /,\,$(@D))" mkdir "$(subst /,\,$(@D))"
+else
+	@mkdir -p "$(@D)"
+endif
+	$(CCCOMP) $(LINK_FLAGS) -MMD -MP -c $< -o $@
+
+-include $(COMP_LINKER_OBJECTS:.o=.d)
 ifeq ($(OS),Windows_NT)
     comp_ext = .exe
     # Keep the local executable usable without MinGW runtime DLLs on PATH.
@@ -220,8 +236,8 @@ else
 	@mkdir -p $(exec_path_r) $(exec_path_d)
 endif
 
-build_comp: compiler_dirs $(COMP_CORE_OBJECTS) $(COMP_ASM_OBJECTS) $(COMP_DRIVER_OBJECT)
-	$(CCCOMP) $(COMP_FLAGS) compiler/comp.cpp $(COMP_CORE_OBJECTS) $(COMP_ASM_OBJECTS) $(COMP_DRIVER_OBJECT) $(COMP_LINK_FLAGS) -o $(target_compiler)
+build_comp: compiler_dirs $(COMP_CORE_OBJECTS) $(COMP_ASM_OBJECTS) $(COMP_DRIVER_OBJECT) $(COMP_LINKER_OBJECTS)
+	$(CCCOMP) $(COMP_FLAGS) compiler/comp.cpp $(COMP_CORE_OBJECTS) $(COMP_ASM_OBJECTS) $(COMP_DRIVER_OBJECT) $(COMP_LINKER_OBJECTS) $(COMP_LINK_FLAGS) -o $(target_compiler)
 	$(compiler_copy)
 ifeq ($(OS),Windows_NT)
 	@if exist ".\$(COMPNAME).exe" del ".\$(COMPNAME).exe"
@@ -230,8 +246,8 @@ else ifeq ("$(wildcard $(shortcut_check_comp))","")
 	$(shortcut_comp)
 endif
 
-build_comp_dbg: compiler_dirs $(COMP_ASM_OBJECTS) $(COMP_DRIVER_OBJECT)
-	$(CCCOMP) $(dbg_flags) $(COMP_FLAGS) compiler/comp.cpp $(COMP_FILES) $(COMP_ASM_OBJECTS) $(COMP_DRIVER_OBJECT) -o $(target_compiler_dbg)
+build_comp_dbg: compiler_dirs $(COMP_ASM_OBJECTS) $(COMP_DRIVER_OBJECT) $(COMP_LINKER_OBJECTS)
+	$(CCCOMP) $(dbg_flags) $(COMP_FLAGS) compiler/comp.cpp $(COMP_FILES) $(COMP_ASM_OBJECTS) $(COMP_DRIVER_OBJECT) $(COMP_LINKER_OBJECTS) -o $(target_compiler_dbg)
 
 build_compiler: build_comp
 build_compiler_dbg: build_comp_dbg
@@ -279,6 +295,10 @@ test_compiler: test_assembly_lowering
 
 target_optimization_tests = $(exec_path_d)/optimization_tests$(comp_ext)
 .PHONY: test_optimizations
+.PHONY: test_power_root
+test_power_root: build_comp build_lowering_vm
+	$(PYTHON) compiler/tests/power_root_integration.py $(target_compiler) $(target_lowering_vm)
+
 test_optimizations: compiler_dirs $(COMP_TEST_OBJECTS)
 	$(CCCOMP) $(COMP_TEST_FLAGS) compiler/tests/optimization_tests.cpp $(COMP_TEST_OBJECTS) -o $(target_optimization_tests)
 	$(target_optimization_tests)
@@ -304,6 +324,10 @@ test_bit_assignment: build_comp build_asm build_lowering_vm
 .PHONY: test_bit_concatenation
 test_bit_concatenation: build_comp build_asm build_lowering_vm
 	$(PYTHON) compiler/regressions/bit_concatenation_integration.py $(target_compiler) $(target_asm) $(target_lowering_vm)
+
+.PHONY: test_bitseq
+test_bitseq: build_comp build_asm build_lowering_vm
+	$(PYTHON) compiler/regressions/bitseq_integration.py $(target_compiler) $(target_asm) $(target_lowering_vm)
 
 # Real BIOS framebuffer, interrupt dispatch, keyboard editing and cursor checks.
 .PHONY: test_bios_io
@@ -382,3 +406,66 @@ $(target_lsp): compiler/lsp/Server.cpp $(COMP_FILES) $(LSP_HEADERS) | compiler_d
 
 test_lsp: build_lsp
 	$(PYTHON) compiler/lsp/tests/protocol_tests.py $(target_lsp)
+
+.PHONY: test_multi_input
+test_multi_input: build_comp build_lowering_vm
+	$(PYTHON) compiler/tests/multi_input_integration.py $(target_compiler) $(target_lowering_vm)
+
+.PHONY: test_storage_classes
+test_storage_classes: build_comp build_lowering_vm
+	$(PYTHON) compiler/regressions/storage_classes_integration.py $(target_compiler) $(target_lowering_vm)
+
+# Standalone TKYO static linker. It shares serialization definitions, not the assembler parser.
+target_linker = $(subst \,/,$(exec_path_r))/$(LINKNAME)$(comp_ext)
+target_linker_dbg = $(subst \,/,$(exec_path_d))/$(LINKNAME)_dbg$(comp_ext)
+ifeq ($(OS),Windows_NT)
+    # Hard links do not require administrator privileges; refresh after rebuilding.
+    shortcut_linker = cmd /c mklink /H ".\$(LINKNAME).exe" "$(subst /,\,$(target_linker))"
+else
+    shortcut_linker = ln -s "$(target_linker)" "./$(LINKNAME)"
+endif
+.PHONY: build_ld build_ld_dbg build_linker build_linker_dbg test_object_linker
+build_ld: compiler_dirs
+	$(CCCOMP) $(LINK_FLAGS) $(LINK_FILES) $(COMP_LINK_FLAGS) -o $(target_linker)
+ifeq ($(OS),Windows_NT)
+	@if exist ".\$(LINKNAME).exe" del ".\$(LINKNAME).exe"
+	$(shortcut_linker)
+else ifeq ("$(wildcard ./$(LINKNAME))","")
+	$(shortcut_linker)
+endif
+
+build_ld_dbg: compiler_dirs
+	$(CCCOMP) $(dbg_flags) $(LINK_FLAGS) $(LINK_FILES) -o $(target_linker_dbg)
+
+build_linker: build_ld
+build_linker_dbg: build_ld_dbg
+build_all: build_ld
+build_dbg: build_ld_dbg
+
+test_object_linker: build_asm build_ld
+	$(PYTHON) linker/tests/integration.py $(target_asm) $(target_linker)
+
+# Segmented ABI: independent CS/DS placement, DS=SS, and absolute compatibility.
+target_segmented_vm = $(exec_path_d)/segmented_vm$(comp_ext)
+.PHONY: build_segmented_vm test_segmented_toolchain
+build_segmented_vm: compiler_dirs
+	$(CC) linker/tests/segmented_vm_runner.c $(filter-out $(wildcard ./*.c),$(SRCS)) -o $(target_segmented_vm)
+
+test_segmented_toolchain: build_asm build_ld build_comp build_segmented_vm
+	$(PYTHON) linker/tests/segmented.py $(target_asm) $(target_linker) $(target_compiler) $(target_segmented_vm)
+
+.PHONY: test_disassembler
+test_disassembler: build_asm build_ld
+	$(PYTHON) assembler/tests/disassembly_tests.py $(target_asm) $(target_linker)
+
+.PHONY: test_mode_instructions
+test_mode_instructions: build_asm build_comp build_ld
+	$(PYTHON) assembler/tests/mode_instructions.py $(target_asm) $(target_compiler) $(target_linker)
+
+.PHONY: test_compiler_objects
+test_compiler_objects: build_comp build_asm build_ld build_lowering_vm
+	$(PYTHON) compiler/tests/object_integration.py $(target_compiler) $(target_asm) $(target_linker) $(target_lowering_vm)
+
+.PHONY: test_compiler_flat
+test_compiler_flat: build_comp build_lowering_vm
+	$(PYTHON) compiler/tests/flat_integration.py $(target_compiler) $(target_lowering_vm)

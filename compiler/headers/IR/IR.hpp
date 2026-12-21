@@ -34,6 +34,7 @@ struct IRFunction {
     std::vector<std::string> parameterLocals = {};
     Token location = {};
     FunctionMode mode = FunctionMode::Normal;
+    bool entry = false;
 };
 struct IRData {
     uint32_t offset = 0;
@@ -48,12 +49,16 @@ struct IRGlobal {
     std::string section;
     bool staticInitialized = false;
     std::vector<IRData> data = {};
+    bool external = false, internal = false;
+    bool uninitialized = false;
+    bool writable = true;
 };
 struct IRLayout {
     std::string kind, symbol;
     std::optional<uint32_t> value;
     Token location;
     std::vector<InlineAssemblyLine> assembly = {};
+    std::vector<std::string> attributes = {};
 };
 struct IRModule {
     std::vector<std::string> typeDefinitions;

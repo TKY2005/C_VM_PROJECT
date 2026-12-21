@@ -46,6 +46,7 @@ Type expressionType(const Expression& e, CompilerContext& c) {
     if (e.kind == K::Assignment) return owner;
     if (e.kind == K::Member) {
         if (owner.kind == Type::Kind::Pointer) owner = *owner.element;
+        if (owner.bitSequence) for (const auto& field : owner.bitSequence->fields) if (field->name == e.text) return field->type;
         auto found = c.types.find(owner.name);
         if (found != c.types.end() && found->second.fields.count(e.text)) return found->second.fields.at(e.text).first;
     }

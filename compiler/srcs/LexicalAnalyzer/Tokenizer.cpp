@@ -25,10 +25,10 @@ std::string decodeString(const Token& token) {
 std::vector<Token> Tokenizer::tokenize(const std::string& source, ErrorBucket& errors,
                                       const std::string& file) const {
     static const std::set<std::string> keywords {"struct", "funcptr", "if", "else", "for", "while",
-        "switch", "case", "default", "break", "return", "import", "const", "sizeof", "ADDRESS", "ALIGN", "SECTION", "NONE", "__asm", "__interrupt", "__freestanding"};
-    static const std::vector<std::string> operators {"...", "<<=", ">>=", "->", "++", "--", "<<", ">>", "<=", ">=",
+        "switch", "case", "default", "break", "return", "import", "const", "static", "extern", "private", "sizeof", "bitseq", "ADDRESS", "ALIGN", "SECTION", "DEFAULT", "NONE", "__asm", "__interrupt", "__freestanding", "__entry"};
+    static const std::vector<std::string> operators {"...", "**=", "<<=", ">>=", "**", "->", "++", "--", "<<", ">>", "<=", ">=",
         "==", "!=", "&&", "||", "+=", "-=", "*=", "/=", "%=", "&=", "^=", "|=",
-        "+", "-", "*", "/", "%", "!", "~", "&", "|", "^", "=", "<", ">", "@"};
+        "+", "-", "*", "/", "%", "!", "~", "&", "|", "^", "=", "<", ">", "@", "$"};
     std::vector<Token> result;
     int row = 1, column = 1;
     size_t i = 0;

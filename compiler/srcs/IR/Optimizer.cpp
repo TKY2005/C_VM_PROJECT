@@ -1,4 +1,5 @@
 #include<IR/Optimizer.hpp>
+#include<IR/IntegerMath.hpp>
 #include<Visitors/Visitors.hpp>
 #include<algorithm>
 #include<functional>
@@ -85,6 +86,7 @@ std::optional<std::string> fold(const IRInstruction& i) {
     if (a.size() == 1) {
         if (op == "neg") return done(0u - a[0]);
         if (op == "bit_not") return done(~a[0]);
+        if (op == "sqrt") return done(integerSquareRoot(a[0]));
         if (op.find("cast<") == 0 && typedInteger(op)) return done(a[0]);
         if (op.find("truth<") == 0 && typedInteger(op)) return done(a[0] != 0);
         if (op.find("logical_not<") == 0 && typedInteger(op)) return done(a[0] == 0);
@@ -92,6 +94,10 @@ std::optional<std::string> fold(const IRInstruction& i) {
     if (op == "element_addr" && a.size() == 3) return done(a[0] + a[1] * a[2]);
     if (op == "field_addr" && a.size() == 2) return done(a[0] + a[1]);
     if (a.size() != 2) return {};
+    if (op == "pow") {
+        auto value = integerPower(a[0], a[1]);
+        return value ? done(*value) : std::nullopt;
+    }
     if (op.find("compare.") == 0 && typedInteger(op)) {
         auto comparison = op.substr(8, op.rfind('<') - 8);
         bool sign = typed(op).find("int") == 0;
@@ -1105,7 +1111,7 @@ std::vector<std::string> irValueUses(const IRInstruction& i) {
 bool irPure(const IRInstruction& i) {
     if (i.result.empty() || !wordType(i.type)) return false;
     const auto& op = i.opcode;
-    if (op == "phi" || op == "neg" || op == "bit_not" || op == "add" || op == "sub" || op == "field_addr" || op == "element_addr" || op == "section_addr") return true;
+    if (op == "phi" || op == "neg" || op == "bit_not" || op == "pow" || op == "sqrt" || op == "add" || op == "sub" || op == "field_addr" || op == "element_addr" || op == "section_addr") return true;
     if (op.find("binary.") == 0) {
         auto s = op.substr(7); return s == "+" || s == "-" || s == "*" || s == "&" || s == "|" || s == "^" || s == "<<" || s == ">>";
     }
@@ -1317,6 +1323,10 @@ bool OptimizationPass::verify(CompilerContext& c) const {
                 if (i.opcode != "phi") pastPhi = true;
                 if (!i.result.empty() && (parameters.count(i.result) || !definitions.emplace(i.result, std::make_pair(k, j)).second)) throw std::runtime_error("duplicate IR result");
                 if ((i.opcode == "call" || i.opcode == "call_raw") && i.callArguments.size() + 1 != i.operands.size()) throw std::runtime_error("invalid call metadata");
+                if ((i.opcode == "pow" || i.opcode == "sqrt") &&
+                    (i.result.empty() || i.type.kind != Type::Kind::Value || i.type.name != "uint32" ||
+                     i.operands.size() != (i.opcode == "pow" ? 2u : 1u)))
+                    throw std::runtime_error("invalid unsigned math instruction");
                 if (i.opcode == "asm_read") {
                     static const Names sources {"al","ah","ax","eax","bl","bh","bx","ebx","cl","ch","cx","ecx","si","di"};
                     if (i.operands.size() != 2 || !sources.count(i.operands[0]) || !wordType(i.type) || i.type.name == "bool" ||
@@ -1365,7 +1375,7 @@ bool OptimizationPass::verify(CompilerContext& c) const {
                 if (seen != cfg.predecessors[k]) throw std::runtime_error("phi is missing a predecessor");
             } else {
                 for (const auto& v : irValueUses(i)) check(v, k, j, false);
-                if (i.opcode.find("binary.") == 0 || i.opcode == "add" || i.opcode == "sub" || i.opcode == "neg" || i.opcode == "bit_not" || i.opcode == "ret")
+                if (i.opcode.find("binary.") == 0 || i.opcode == "add" || i.opcode == "sub" || i.opcode == "neg" || i.opcode == "bit_not" || i.opcode == "pow" || i.opcode == "sqrt" || i.opcode == "ret")
                     for (const auto& v : i.operands) expect(v, i.type.str(false));
                 if (i.opcode.find("compare.") == 0 || i.opcode.find("cast<") == 0 || i.opcode.find("truth<") == 0 || i.opcode.find("logical_not<") == 0)
                     for (const auto& v : i.operands) expect(v, typed(i.opcode));

@@ -31,9 +31,13 @@ class Assembler {
         bool printListing = false,
         uint64_t maximumImageSize = std::numeric_limits<uint64_t>::max(),
         std::map<std::string, uint32_t> symbols = {},
-        bool printSymbols = false
+        bool printSymbols = false,
+        bool flat = false,
+        bool absolute = false
     );
     // Same pipeline and diagnostics, accepting generated assembly directly.
+    // resultBytes selects in-memory output: no destination is opened or listing
+    // printed, and the caller's buffer is preserved on failure.
     int assembleText(
         std::string source,
         std::string sourceName,
@@ -41,7 +45,10 @@ class Assembler {
         bool printListing = false,
         uint64_t maximumImageSize = std::numeric_limits<uint64_t>::max(),
         std::map<std::string, uint32_t> symbols = {},
-        bool printSymbols = false
+        bool printSymbols = false,
+        bool flat = false,
+        std::vector<uint8_t>* resultBytes = nullptr,
+        bool absolute = false
     );
 };
 

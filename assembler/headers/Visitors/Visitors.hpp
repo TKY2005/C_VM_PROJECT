@@ -9,6 +9,7 @@
 #include<cstddef>
 #include<limits>
 #include<stdexcept>
+#include "../../../shared/TkyFormat.hpp"
 
 #include<LexicalAnalyzer/Tokenizer.hpp>
 #include<ISA_encoding_info.h>
@@ -41,6 +42,18 @@ class ResNode; // NT
 class StringNode; // T
 class MemExpr; // NT
 
+class Linkage;
+class DirEntry;
+class DirAlign;
+struct ObjectSectionState {
+    tkyo::Section section;
+    uint32_t origin = 0, cursor = 0;
+    bool anchored = false, explicitAttributes = false;
+};
+struct ObjectSymbolState {
+    uint32_t section = tkyo::Absolute;
+    uint8_t kind = tkyo::Notype;
+};
 class AsmContext {
     public:
 
@@ -57,6 +70,21 @@ class AsmContext {
     std::map<const ParseObject*, std::vector<uint32_t>> nodeAddresses;
     std::map<const ParseObject*, std::vector<uint32_t>> nodeLengths;
     std::vector<uint8_t> generatedBytes;
+    bool objectMode = false;
+    bool absoluteOutput = false;
+    uint32_t currentSection = 0;
+    std::vector<ObjectSectionState> objectSections;
+    std::map<std::string, uint32_t> objectSectionNames;
+    std::map<std::string, ObjectSymbolState> objectSymbols;
+    std::map<std::string, ParseObject*> equExpressions;
+    std::map<std::string, std::pair<uint32_t,uint32_t>> equLocations;
+    std::set<std::string> imports, exports, referencedSections;
+    std::string entrySymbol;
+    std::vector<std::pair<std::string, tkyo::Relocation>> objectRelocations;
+    std::map<const ParseObject*, std::vector<uint32_t>> nodeSections;
+    void resetObjectLayout();
+    void selectSection(const std::string&, const std::vector<std::string>& attributes = {});
+    void anchorSection();
 
     void incProgramOffset(uint32_t val) {
         if (val > std::numeric_limits<uint32_t>::max() - program_counter) {
@@ -82,6 +110,9 @@ class AsmContext {
 
 class NodeVisitor {
     public:
+    virtual std::any visit(Linkage&, AsmContext&);
+    virtual std::any visit(DirEntry&, AsmContext&);
+    virtual std::any visit(DirAlign&, AsmContext&);
 
     virtual ~NodeVisitor() = default;
 
@@ -216,6 +247,7 @@ class SemanticAnalysisVisitor : public NodeVisitor {
 
 class SymbolLengthVisitor : public NodeVisitor {
     public:
+    std::any visit(DirAlign&, AsmContext&) override;
     std::any calculate(ParseResult& result, AsmContext& c);
 
     std::any visit(Binary& a, AsmContext& c) override;
@@ -242,13 +274,14 @@ class SymbolLengthVisitor : public NodeVisitor {
 
     void layout(ParseObject& a, AsmContext& c);
     void record(ParseObject& a, AsmContext& c, uint32_t address, uint32_t length);
-    void defineSymbol(const std::string& name, uint32_t value, AsmContext& c);
+    void defineSymbol(const std::string& name, uint32_t value, AsmContext& c, bool allocated = true);
     uint32_t instructionLength(Instruction& a, AsmContext& c);
     uint32_t currentValue(ParseObject& a, AsmContext& c);
 };
 
 class CodeGenerationVisitor : public NodeVisitor {
     public:
+    std::any visit(DirAlign&, AsmContext&) override;
     std::any generate(ParseResult& result, AsmContext& c);
 
     std::any visit(Binary& a, AsmContext& c) override;
@@ -273,6 +306,7 @@ class CodeGenerationVisitor : public NodeVisitor {
     ExpressionEvalVisitor evaluator;
     std::map<const ParseObject*, size_t> addressIndices;
     std::map<uint32_t, uint64_t> outputRanges; // Nonempty, disjoint emitted intervals.
+    std::map<uint32_t, std::map<uint32_t, uint64_t>> sectionRanges;
 
     uint32_t nextAddress(ParseObject& a, AsmContext& c);
     uint32_t nextLength(ParseObject& a, AsmContext& c);
@@ -282,6 +316,27 @@ class CodeGenerationVisitor : public NodeVisitor {
     uint8_t valueSize(uint8_t operandType);
 };
 
+struct SymbolicValue {
+    uint32_t value = 0;
+    std::map<std::string, int64_t> terms;
+};
+class RelocationExpressionVisitor : public ExpressionVisitor {
+    public:
+    SymbolicValue evaluate(ParseObject&, AsmContext&);
+    std::any visit(Binary&, AsmContext&) override;
+    std::any visit(Unary&, AsmContext&) override;
+    std::any visit(Grouping&, AsmContext&) override;
+    std::any visit(Number&, AsmContext&) override;
+    std::any visit(Special&, AsmContext&) override;
+    std::any visit(Symbol&, AsmContext&) override;
+    std::any visit(StringNode&, AsmContext&) override;
+    std::any visit(Register&, AsmContext&) override;
+    private:
+    std::set<std::string> active;
+    void simplify(SymbolicValue&, AsmContext&);
+};
+void recordObjectValue(ParseObject&, uint32_t address, uint8_t width, AsmContext&);
+tkyo::ObjectFile buildObject(AsmContext&);
 class AssemblerPipeline {
     public:
     std::any assemble(ParseResult& result, AsmContext& c);

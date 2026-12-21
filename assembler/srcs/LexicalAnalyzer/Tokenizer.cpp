@@ -135,7 +135,7 @@ vector<Token> Tokenizer::tokenize(string source) {
             toklist.emplace_back(current, MainType::DECL, SubType::NONE, row, colstart);
         }
 
-        else if (Lexer::isAlpha(cur)) {
+        else if (Lexer::isAlpha(cur) || Lexer::isSeperator(cur)) {
             while (((isalnum(getCurChar())) || Lexer::isSeperator(getCurChar())) && !isAtEnd()) consume();
             MainType m = Lexer::decideMainType(current);
             SubType s = Lexer::decideSubType(current, m);

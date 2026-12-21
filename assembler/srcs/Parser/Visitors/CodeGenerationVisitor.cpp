@@ -15,6 +15,7 @@
 
 namespace {
 struct EncodedOperand {
+    ParseObject* expression = nullptr;
     uint8_t type = UNKNOWN;
     uint8_t registerCode = REG_UNSELECTED;
     uint32_t value = 0;
@@ -62,6 +63,8 @@ std::any CodeGenerationVisitor::generate(ParseResult& result, AsmContext& c)
     c.generatedBaseAddress = 0;
     addressIndices.clear();
     outputRanges.clear();
+    sectionRanges.clear(); c.objectRelocations.clear();
+    if (c.objectMode) for (auto& state : c.objectSections) state.section.bytes.clear();
     for (const auto& node : result.parsedLines) {
         if (!node) throw std::runtime_error("parser produced an empty node");
         try {
@@ -86,6 +89,10 @@ uint32_t CodeGenerationVisitor::nextAddress(ParseObject& a, AsmContext& c)
     if (index >= addresses->second.size()) {
         throw std::runtime_error("code generation visited a node more times than layout");
     }
+    if (c.objectMode) {
+        c.currentSection=c.nodeSections.at(&a).at(index);
+        c.section_begin=c.objectSections[c.currentSection].origin;
+    }
     return addresses->second[index++];
 }
 
@@ -106,6 +113,20 @@ void CodeGenerationVisitor::ensureOutputRange(uint32_t address, uint32_t length,
 {
     // Zero-byte reservations must not establish a flat image base.
     if (!length) return;
+    if (c.objectMode) {
+        auto& state=c.objectSections[c.currentSection];
+        tkyo::require(address >= state.origin, "output precedes section origin");
+        auto& ranges=sectionRanges[c.currentSection]; const uint64_t end=uint64_t(address)+length;
+        auto next=ranges.lower_bound(address);
+        tkyo::require((next==ranges.end() || next->first>=end) && (next==ranges.begin() || std::prev(next)->second<=address), "generated output overlaps a previously emitted address range");
+        uint32_t begin=address; uint64_t finish=end;
+        if (next!=ranges.begin() && std::prev(next)->second==address) { auto previous=std::prev(next);begin=previous->first;ranges.erase(previous); }
+        if (next!=ranges.end() && next->first==end) {finish=next->second;ranges.erase(next);}
+        ranges[begin]=finish;
+        tkyo::require(end-state.origin<=state.section.memorySize,"output exceeds section layout");
+        if (state.section.type!=tkyo::Nobits && state.section.bytes.size()<end-state.origin) state.section.bytes.resize(size_t(end-state.origin),0);
+        return;
+    }
     if (length > std::numeric_limits<uint32_t>::max() - address) {
         throw std::runtime_error("generated output exceeds the 32-bit address space");
     }
@@ -154,6 +175,11 @@ void CodeGenerationVisitor::ensureOutputRange(uint32_t address, uint32_t length,
 void CodeGenerationVisitor::emitByte(uint32_t& address, uint8_t value, AsmContext& c)
 {
     ensureOutputRange(address, 1, c);
+    if (c.objectMode) {
+        auto& state=c.objectSections[c.currentSection];
+        tkyo::require(state.section.type!=tkyo::Nobits,"cannot emit bytes into .bss");
+        state.section.bytes[address-state.origin]=value; ++address; return;
+    }
     const size_t offset = static_cast<size_t>(address - c.generatedBaseAddress);
     c.generatedBytes[offset] = value;
     ++address;
@@ -225,6 +251,7 @@ std::any CodeGenerationVisitor::visit(DataNode& a, AsmContext& c)
             c.program_counter = cursor;
             c.section_offset = cursor - c.section_begin;
             uint32_t value = std::any_cast<uint32_t>(evaluator.eval(*datum, c));
+            recordObjectValue(*datum,cursor,a.size,c);
             emitValue(cursor, value, a.size, c);
         }
     }
@@ -240,6 +267,7 @@ std::any CodeGenerationVisitor::visit(ResNode& a, AsmContext& c)
     uint32_t length = nextLength(a, c);
     if (!length) return length;
     ensureOutputRange(start, length, c);
+    if (c.objectMode) return length;
     const size_t offset = static_cast<size_t>(start - c.generatedBaseAddress);
     std::fill(
         c.generatedBytes.begin() + offset,
@@ -287,6 +315,7 @@ std::any CodeGenerationVisitor::visit(Instruction& a, AsmContext& c)
     for (size_t i = 0; i < a.operands.size(); ++i) {
         ParseObject& operand = *a.operands[i];
         EncodedOperand encoded;
+        encoded.expression=&operand;
 
         if (Register* reg = dynamic_cast<Register*>(&operand)) {
             encoded.type = registerType(reg->size);
@@ -308,6 +337,7 @@ std::any CodeGenerationVisitor::visit(Instruction& a, AsmContext& c)
                 encoded.index = ArchInfo::index_select_map.at(memory->indexReg->name);
             }
             encoded.value = std::any_cast<uint32_t>(evaluator.evalMemory(*memory->memexpr, c));
+            encoded.expression=memory->memexpr.get();
         }
         else if (Symbol* symbol = dynamic_cast<Symbol*>(&operand)) {
             a.location = operand.location;
@@ -397,15 +427,18 @@ std::any CodeGenerationVisitor::visit(Instruction& a, AsmContext& c)
             );
             emitByte(cursor, displacementInfo, c);
             if (memoryOperand->displacementEnabled) {
+                recordObjectValue(*memoryOperand->expression,cursor,4,c);
                 emitValue(cursor, memoryOperand->value, 4, c);
             }
         }
 
         if (immediateIndex < operands.size()) {
             const uint8_t size = operands.size() == 1 ? 4 : valueSize(dest.type);
+            recordObjectValue(*operands[immediateIndex].expression,cursor,size,c);
             emitValue(cursor, operands[immediateIndex].value, size, c);
         }
         if (symbolIndex < operands.size()) {
+            recordObjectValue(*operands[symbolIndex].expression,cursor,4,c);
             emitValue(cursor, operands[symbolIndex].value, 4, c);
         }
     }
@@ -419,6 +452,12 @@ std::any CodeGenerationVisitor::visit(Instruction& a, AsmContext& c)
 std::any CodeGenerationVisitor::visit(MemExpr& a, AsmContext& c)
 {
     return evaluator.evalMemory(*a.memexpr, c);
+}
+
+std::any CodeGenerationVisitor::visit(DirAlign& a, AsmContext& c) {
+    const auto start=nextAddress(a,c), length=nextLength(a,c);
+    if (length) ensureOutputRange(start,length,c);
+    return true;
 }
 
 std::any CodeGenerationVisitor::visit(Register& a, AsmContext& c)

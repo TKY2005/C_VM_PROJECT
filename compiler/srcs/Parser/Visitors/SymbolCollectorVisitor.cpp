@@ -12,6 +12,8 @@ bool deferred(Expression& e, CompilerContext& c) {
         return id && c.symbols[id].kind == Symbol::Kind::Section && !c.symbols[id].address;
     }
     if (e.kind != K::Unary && e.kind != K::Binary && e.kind != K::Cast && e.kind != K::BitExtract && e.kind != K::BitConcat) return false;
+    // The assembler's relocation expression grammar has no POW/SQRT operators.
+    if (e.kind == K::Binary && e.text == "**") return false;
     if ((e.kind == K::BitExtract || e.kind == K::BitConcat) && !e.bitWidth) return false;
     if (e.kind == K::Unary && e.text != "+" && e.text != "-" && e.text != "!" && e.text != "~") return false;
     if (e.kind == K::Cast && !c.integer(e.type)) return false;
@@ -77,7 +79,8 @@ void SymbolCollectorVisitor::align(const Token& token, CompilerContext& c) {
 }
 void SymbolCollectorVisitor::collect(ParseResult& result, CompilerContext& c) {
     hasCode = false;
-    for (const auto& symbol : c.symbols) if (symbol.kind == Symbol::Kind::Function) hasCode = true;
+    for (const auto& symbol : c.symbols)
+        if (auto* function = dynamic_cast<Function*>(symbol.declaration); function && function->body) hasCode = true;
     for (const auto& node : result.declarations)
         if (auto* statement = dynamic_cast<Statement*>(node.get()); statement &&
             statement->kind == Statement::Kind::Assembly && !statement->assemblyPlan.empty()) hasCode = true;
@@ -103,13 +106,16 @@ void SymbolCollectorVisitor::collect(ParseResult& result, CompilerContext& c) {
 std::any SymbolCollectorVisitor::visit(Variable& node, CompilerContext& c) {
     if (!node.symbol) return false;
     auto& symbol = c.symbols[node.symbol];
+    if (symbol.storage == StorageClass::Extern || symbol.declaration != &node) return true;
+    // Function-local statics are emitted after the user layout stream, not in a frame.
+    if (symbol.kind == Symbol::Kind::Data && node.scope) { symbol.address.reset(); symbol.section = section; return true; }
     if (inFunction) {
         symbol.offset = localOffset;
         if (uint64_t(localOffset) + symbol.size > UINT32_MAX) c.errors.add(node.token, "layout", "function storage exceeds 32 bits");
         else localOffset += symbol.size;
     } else {
         c.ir.layout.push_back({"symbol", symbol.irName, {}, node.token});
-        align(node.token, c); symbol.address = counter; symbol.section = section;
+        align(node.token, c); symbol.address = c.objectOutput ? std::optional<uint32_t>{} : counter; symbol.section = section;
         if (counter) {
             uint64_t end = uint64_t(*counter) + symbol.size;
             if (end > UINT32_MAX) { c.errors.add(node.token, "layout", "data allocation exceeds the TKY address space"); counter.reset(); }
@@ -119,9 +125,10 @@ std::any SymbolCollectorVisitor::visit(Variable& node, CompilerContext& c) {
     return true;
 }
 std::any SymbolCollectorVisitor::visit(Function& node, CompilerContext& c) {
+    if (!node.body) return true;
     if (node.symbol) c.ir.layout.push_back({"symbol", c.symbols[node.symbol].irName, {}, node.token});
     align(node.token, c);
-    if (node.symbol) { c.symbols[node.symbol].address = counter; c.symbols[node.symbol].section = section; }
+    if (node.symbol) { c.symbols[node.symbol].address = c.objectOutput ? std::optional<uint32_t>{} : counter; c.symbols[node.symbol].section = section; }
     // No instruction-size guesses: all following placements remain relocatable until ADDRESS.
     counter.reset(); bool outerFunction = inFunction; uint32_t outerOffset = localOffset;
     inFunction = true; localOffset = 0;
@@ -146,16 +153,16 @@ std::any SymbolCollectorVisitor::visit(Statement& node, CompilerContext& c) {
 }
 std::any SymbolCollectorVisitor::visit(Directive& node, CompilerContext& c) {
     if (node.name == "SECTION") {
-        c.ir.layout.push_back({"section", node.section, {}, node.token});
+        c.ir.layout.push_back({node.none ? "section_default" : "section", node.section, {}, node.token, {}, node.attributes});
         section = node.section; size_t id = c.lookup(0, section);
-        if (id && c.symbols[id].declaration == &node) c.symbols[id].address = counter;
+        if (id && c.symbols[id].declaration == &node) c.symbols[id].address = c.objectOutput ? std::optional<uint32_t>{} : counter;
     } else if (node.name == "ALIGN" && node.none) {
         alignment = 1; alignmentPending = false; c.ir.layout.push_back({"align", "", 1, node.token});
     }
     else {
         auto value = c.constant(*node.expression);
         if (!value && deferred(*node.expression, c)) {
-            if (finalPass && !hasCode) c.errors.add(node.token, "layout", "unresolved section address constraints");
+            if (finalPass && !hasCode && !c.objectOutput) c.errors.add(node.token, "layout", "unresolved section address constraints");
             c.ir.layout.push_back({node.name == "ADDRESS" ? "address_expr" : "align_expr", expressionText(*node.expression, c), {}, node.token});
             counter.reset();
             if (node.name == "ALIGN") alignmentPending = true;
@@ -165,6 +172,9 @@ std::any SymbolCollectorVisitor::visit(Directive& node, CompilerContext& c) {
         } else if (node.name == "ADDRESS") {
             counter = uint32_t(*value); c.ir.layout.push_back({"address", "", uint32_t(*value), node.token});
         } else {
+            if (c.objectOutput && (uint32_t(*value) & (uint32_t(*value) - 1))) {
+                c.errors.add(node.token, "layout", "object alignment must be a power of two"); return false;
+            }
             alignment = uint32_t(*value); alignmentPending = false; c.ir.layout.push_back({"align", "", alignment, node.token}); align(node.token, c);
         }
     }

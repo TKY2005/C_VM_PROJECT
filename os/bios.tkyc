@@ -32,6 +32,7 @@
 
 #define IC_CMD_PORT 0x20
 #define IC_DATA_PORT 0x21
+#define MEM_SIZE_PORT 0x10
 
 #define MUTABLE_DATA_BASE 0x00
 #define NULL 0x00
@@ -112,6 +113,14 @@ void bios_entry() {
 	}
 	bprintln("==========T.K.Y BIOS V4.0==========", COLOR_GREEN, COLOR_BLACK);
 
+    char[50] s = {0};
+
+    uint memsize = io_read(MEM_SIZE_PORT);
+    bitoa(memsize, 10, s);
+
+    bprintall("found ", s, " bytes of memory ok.");
+    crlf();
+
     if (disk_read(0, 1, 0, BOOTLOADER_ADDR) != 0) {
         bprintln("COULDN'T LOAD THE BOOTLOADER.", COLOR_RED, COLOR_BLACK);
         bios_finish();
@@ -132,6 +141,14 @@ int bios_finish() {
 }
 
 [SECTION "BIOS_HELPERS"]
+
+void bprintall(... strs) {
+    uint i = 0;
+    while (strs[i]) {
+        bprint((char*) strs[i], COLOR_WHITE, COLOR_BLACK);
+        i++;
+    }
+}
 
 __freestanding int disk_read(uint8 did, uint16 sector_count, uint32 LBA, uint8* dest) {
     __asm {

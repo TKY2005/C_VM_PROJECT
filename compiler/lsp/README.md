@@ -21,6 +21,44 @@ The stdio protocol is the default; `--stdio`, `--help`, and `--version` are acce
 All logging goes to stderr. The JSON dependency is pinned and vendored with its
 license under [vendor](vendor/README.md).
 
+## Integer power and square root (server 0.7.0)
+
+`base ** exponent`, `target **= exponent`, and `$value` use the shared compiler
+parser and integer type checker. Operator hovers describe unsigned `pow` / `sqrt`
+semantics and precedence; navigation and completion inside operands are retained.
+The existing extension 2.8.0 package bundles this updated server.
+
+## Multi-input programs (server 0.5.0)
+
+The VS Code extension's `tkyc.sourceFiles` setting lists ordered inputs, just like
+`tkyc os.tkyc ds.tkyc -o kernel.tky`:
+
+```json
+{ "tkyc.sourceFiles": ["os.tkyc", "ds.tkyc"] }
+```
+
+Paths are relative to the first workspace folder, or absolute. Changing the list
+restarts the server. Other LSP clients can provide `initializationOptions.sourceFiles`
+with an ordered array of file paths; relative paths use `rootUri`, or the server's
+working directory if no root URI is provided.
+
+Configured inputs and their imports are analyzed together using
+`Compiler::compileSources` in legacy aggregate Query mode, with shared file scope
+and include-once guards for program navigation. This editor index is not the CLI's
+independent Object-mode compilation model; per-unit CLI diagnostics remain authoritative
+for cross-unit visibility (including identically named private definitions).
+Go-to-definition follows header prototypes and calls to the implementation
+in another input. Unsaved buffers override disk contents for both imports and
+explicit inputs. File watcher events also invalidate snapshots for configured
+sources, including missing inputs. Header-only editing uses the configured program
+even if no implementation is open. Missing referenced implementations and signature
+conflicts are diagnosed without generating code. Recovery queries retain all inputs
+after an unfinished declaration in an earlier file.
+
+The server does not scan arbitrary workspace files for implementations. An empty
+source list preserves standalone/import-driven analysis; unrelated documents stay
+standalone even when a program is configured.
+
 ## Analysis and document ownership
 
 `Compiler::compileSource(source, path, loader, CompilationMode::Analysis)` runs
@@ -98,6 +136,12 @@ syntax highlighting and frontend diagnostics but no symbol navigation yet.
 References, rename and formatting are not advertised.
 
 ## Completion and signature help
+
+Bitseq layouts use the shared declaration parser and storage-size checks. The
+keyword has a layout-contract hover; field hovers show type and bit count.
+Dot completion and go-to-definition use the per-variable overlay rather than
+the backing struct's native fields. Layout fields appear under their variable
+in the document outline. No initializer or extra storage is introduced by a view.
 
 Version 0.2 adds `textDocument/completion` (trigger: `.`) and
 `textDocument/signatureHelp` (triggers: `(` and `,`, retrigger: `)`). Completion

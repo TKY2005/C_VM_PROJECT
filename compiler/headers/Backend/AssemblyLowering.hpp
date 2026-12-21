@@ -5,8 +5,9 @@
 
 namespace tky {
 class CompilerContext;
-// Emits source-ordered flat assembly with statically initialized global data.
-// The execution environment supplies the stack and chooses which code to invoke.
+// Object compilations emit sectioned, relocatable assembly with explicit linkage
+// and entry metadata. Legacy Full compilations retain flat source-order lowering.
+// The execution environment supplies runtime state; no startup is synthesized.
 class AssemblyLoweringPass {
     public:
     // Plans scratch usage, finalizes context.frames, then emits assembly without

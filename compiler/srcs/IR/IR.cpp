@@ -19,6 +19,7 @@ void IRModule::print(std::ostream& out) const {
     for (const auto& event : layout) {
         out << "layout " << event.kind << ' ' << std::quoted(event.symbol);
         if (event.value) out << ' ' << *event.value;
+        for (const auto& attribute : event.attributes) out << ", " << attribute;
         out << '\n';
         printAssembly(out, event.assembly);
     }
@@ -32,7 +33,8 @@ void IRModule::print(std::ostream& out) const {
         out << "\\00\"\n";
     }
     for (const auto& global : globals) {
-        out << global.name << " = global " << global.type.str() << " size " << global.size;
+        out << global.name << " = " << (global.external ? "extern " : global.internal ? "internal global " : "global ")
+            << global.type.str() << " size " << global.size;
         if (global.address) out << " address " << *global.address;
         else out << " address relocatable";
         out << " section " << std::quoted(global.section) << '\n';
@@ -41,8 +43,9 @@ void IRModule::print(std::ostream& out) const {
     }
     for (const auto& function : functions) {
         out << "\nfunction ";
+        if (function.entry) out << "__entry ";
         if (function.mode == FunctionMode::Interrupt) out << "__interrupt ";
-        if (function.mode == FunctionMode::Freestanding) out << "__freestanding ";
+        if (function.mode == FunctionMode::Freestanding && !function.entry) out << "__freestanding ";
         out << function.returnType.str() << ' ' << function.name << '(';
         for (size_t i = 0; i < function.parameters.size(); ++i) {
             if (i) out << ", ";

@@ -2,7 +2,7 @@
   "name": "tkyc",
   "displayName": "TKYC Language Support",
   "description": "TKYC highlighting, diagnostics, navigation, completion, and signature help.",
-  "version": "2.6.0",
+  "version": "2.8.0",
   "publisher": "tkyc-local",
   "private": true,
   "extensionKind": ["workspace"],
@@ -30,7 +30,8 @@
           "tkyc"
         ],
         "extensions": [
-          ".tkyc"
+          ".tkyc",
+          ".tkyh"
         ],
         "configuration": "./language-configuration.json"
       }
@@ -51,6 +52,13 @@
     "configuration": {
       "title": "TKYC",
       "properties": {
+        "tkyc.sourceFiles": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "scope": "resource",
+          "description": "Ordered TKYC inputs for one program, matching the compiler command line. Paths are relative to the workspace folder, or absolute. Empty preserves single-file/import analysis."
+        },
         "tkyc.serverPath": {
           "type": "string",
           "default": "",

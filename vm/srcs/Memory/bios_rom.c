@@ -104,7 +104,7 @@ int bios_rom_read_byte(BIOS_ROM* m, uint32_t addr, uint8_t* result) {
     addr = addr2bios(addr);
     if (bios_is_valid_addr(m, addr)){
 	  *result = m->mem[addr];
-	  return 0;
+	  return MEM_READ_SUCCESS;
     }
   else return MEM_READ_FAILURE;
 }
@@ -114,7 +114,7 @@ int bios_rom_read_word(BIOS_ROM* m, uint32_t addr, uint16_t* result) {
     uint8_t high = m->mem[addr];
     uint8_t low = m->mem[addr + 1];
     *result = (high << 8) | low;
-    return 0;
+    return MEM_READ_SUCCESS;
   }
   else return MEM_READ_FAILURE;
 }
@@ -128,7 +128,7 @@ int bios_rom_read_dword(BIOS_ROM* m, uint32_t addr, uint32_t* result) {
   uint16_t low = (m->mem[addr + 2] << 8) | m->mem[addr + 3];
 
   *result = (high << 16) | low;
-  return 0;
+  return MEM_READ_SUCCESS;
 }
 int bios_rom_read_bytes(BIOS_ROM* m, uint32_t addr, size_t count, uint8_t* result) {
     addr = addr2bios(addr);
@@ -139,7 +139,7 @@ int bios_rom_read_bytes(BIOS_ROM* m, uint32_t addr, size_t count, uint8_t* resul
         }
         result[i] = m->mem[addr + i];
     }
-    return 0;
+    return MEM_READ_SUCCESS;
 }
 
 bool bios_is_valid_addr(BIOS_ROM* m, uint32_t addr) {

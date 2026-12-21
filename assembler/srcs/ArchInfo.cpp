@@ -27,7 +27,7 @@ vector<string> ArchInfo::reglist = {
 };
 
 vector<string> ArchInfo::dirList = {
-	"org", "section", "equ", "define", "times", 
+	"org", "section", "equ", "define", "times", "global", "extern", "align", "entry",
 	"byte", "word", "dword",
 	"defb", "defw", "defdw",
 	"resb", "resw", "resdw"
@@ -138,7 +138,9 @@ map<string, uint8_t> ArchInfo::insmap = {
     {"slp", (ubyte)INS_SLP},
     {"pshall", (ubyte)INS_PSHALL},
     {"popall", (ubyte)INS_POPALL},
-    {"pcreq", (ubyte)INS_PCREQ}
+    {"pcreq", (ubyte)INS_PCREQ},
+    {"smode", (ubyte) INS_SMODE},
+    {"amode", (ubyte) INS_AMODE}
 };
 
 map<string, uint8_t> ArchInfo::reg_select_map = {

@@ -10,6 +10,8 @@ void CompilerPipeline::run(ParseResult& result, CompilerContext& context, bool g
     SymbolCollectorVisitor collector; collector.collect(result, context);
     if (context.errors.hasFailed()) return;
     if (!generateCode) return;
+    context.validateDefinitions();
+    if (context.errors.hasFailed()) return;
     IRGeneratorVisitor generator; generator.generate(result, context);
     if (context.errors.hasFailed()) return;
     warnInterruptStack(context);

@@ -40,6 +40,7 @@ std::any SymbolLengthVisitor::calculate(ParseResult& result, AsmContext& c)
         c.nodeAddresses.clear();
         c.nodeLengths.clear();
         definedSymbols.clear();
+        if (c.objectMode) c.resetObjectLayout();
         c.allowUnresolvedSymbols = true;
 
         for (const auto& node : result.parsedLines) {
@@ -75,6 +76,7 @@ std::any SymbolLengthVisitor::calculate(ParseResult& result, AsmContext& c)
     c.nodeAddresses.clear();
     c.nodeLengths.clear();
     definedSymbols.clear();
+    if (c.objectMode) c.resetObjectLayout();
     c.allowUnresolvedSymbols = false;
     for (const auto& node : result.parsedLines) {
         try {
@@ -100,9 +102,15 @@ void SymbolLengthVisitor::record(ParseObject& a, AsmContext& c, uint32_t address
 {
     c.nodeAddresses[&a].push_back(address);
     c.nodeLengths[&a].push_back(length);
+    if (c.objectMode) {
+        c.nodeSections[&a].push_back(c.currentSection);
+        auto& state=c.objectSections[c.currentSection];
+        if (length) { c.anchorSection(); tkyo::require(address >= state.origin, "org places bytes before the section origin");
+            state.section.memorySize=std::max(state.section.memorySize,tkyo::checked(uint64_t(address-state.origin)+length)); }
+    }
 }
 
-void SymbolLengthVisitor::defineSymbol(const std::string& name, uint32_t value, AsmContext& c)
+void SymbolLengthVisitor::defineSymbol(const std::string& name, uint32_t value, AsmContext& c, bool allocated)
 {
     const std::string normalizedName = symbolName(name);
     if (normalizedName.empty()) throw std::runtime_error("symbol name cannot be empty");
@@ -110,6 +118,15 @@ void SymbolLengthVisitor::defineSymbol(const std::string& name, uint32_t value, 
         throw std::runtime_error("duplicate symbol '" + normalizedName + "'");
     }
     c.symMap[normalizedName] = value;
+    if (c.objectMode) {
+        auto existing=c.objectSymbols.find(normalizedName);
+        tkyo::require(existing==c.objectSymbols.end()||existing->second.kind!=tkyo::SectionSymbol,"symbol conflicts with section name: "+normalizedName);
+        if(allocated) {
+            c.anchorSection(); c.objectSymbols[normalizedName]={c.currentSection,tkyo::Notype};
+            auto& state=c.objectSections[c.currentSection];
+            state.section.memorySize=std::max(state.section.memorySize,value-state.origin);
+        }
+    }
 }
 
 uint32_t SymbolLengthVisitor::currentValue(ParseObject& a, AsmContext& c)
@@ -194,8 +211,10 @@ std::any SymbolLengthVisitor::visit(Symbol& a, AsmContext& c)
 
 std::any SymbolLengthVisitor::visit(DataNode& a, AsmContext& c)
 {
+    if (c.objectMode) tkyo::require(c.objectSections[c.currentSection].section.type != tkyo::Nobits, "initialized data is not allowed in .bss");
     const uint32_t address = c.program_counter;
     if (a.hasSymbol) defineSymbol(a.symbol, address, c);
+    if (c.objectMode && a.hasSymbol) c.objectSymbols[symbolName(a.symbol)].kind=tkyo::Object;
 
     uint64_t length = 0;
     for (const auto& datum : a.data) {
@@ -215,6 +234,7 @@ std::any SymbolLengthVisitor::visit(ResNode& a, AsmContext& c)
 {
     const uint32_t address = c.program_counter;
     if (a.hasSymbol) defineSymbol(a.symbol, address, c);
+    if (c.objectMode && a.hasSymbol) c.objectSymbols[symbolName(a.symbol)].kind=tkyo::Object;
     const uint32_t count = currentValue(*a.expr, c);
     a.exprVal = count;
     a.address = address;
@@ -226,6 +246,9 @@ std::any SymbolLengthVisitor::visit(ResNode& a, AsmContext& c)
 
 std::any SymbolLengthVisitor::visit(DirSection& a, AsmContext& c)
 {
+    if (c.objectMode) {
+        c.selectSection(a.name,a.attributes); record(a,c,c.program_counter,0); return c.program_counter;
+    }
     const uint32_t address = c.program_counter;
     const std::string name = symbolName(a.name);
     if (c.sectionAddresses.find(name) == c.sectionAddresses.end()) {
@@ -243,6 +266,11 @@ std::any SymbolLengthVisitor::visit(DirORG& a, AsmContext& c)
     record(a, c, address, 0);
     a.val = currentValue(*a.expr, c);
     c.setProgramOffset(a.val);
+    if (c.objectMode && !c.objectSections[c.currentSection].anchored) {
+        auto& state=c.objectSections[c.currentSection]; state.origin=a.val; state.cursor=a.val;
+        c.section_begin=a.val; c.section_offset=0;
+        const auto name=symbolName(state.section.name); c.symMap[name]=a.val;
+    }
     return a.val;
 }
 
@@ -260,6 +288,7 @@ std::any SymbolLengthVisitor::visit(DirTimes& a, AsmContext& c)
 
 std::any SymbolLengthVisitor::visit(Instruction& a, AsmContext& c)
 {
+    if (c.objectMode) tkyo::require(c.objectSections[c.currentSection].section.flags & tkyo::Exec, "instruction in a non-executable section");
     const uint32_t address = c.program_counter;
     const uint32_t length = instructionLength(a, c);
     a.address = address;
@@ -291,7 +320,23 @@ std::any SymbolLengthVisitor::visit(EquNode& a, AsmContext& c)
 {
     const uint32_t address = c.program_counter;
     a.value = currentValue(*a.expr, c);
-    defineSymbol(a.symbol, a.value, c);
+    defineSymbol(a.symbol, a.value, c, false);
+    if (c.objectMode) {
+        c.objectSymbols[symbolName(a.symbol)]={tkyo::Absolute,tkyo::Notype};
+        c.equExpressions[symbolName(a.symbol)]=a.expr.get();
+        c.equLocations[symbolName(a.symbol)]={c.currentSection,address};
+    }
     record(a, c, address, 0);
     return a.value;
+}
+
+std::any SymbolLengthVisitor::visit(DirAlign& a, AsmContext& c) {
+    const auto alignment=currentValue(*a.expr,c), start=c.program_counter;
+    const auto origin=c.objectMode ? c.objectSections[c.currentSection].origin : 0;
+    const auto end=tkyo::checked(tkyo::align(start-origin,alignment)+origin);
+    if (c.objectMode) {
+        auto& state=c.objectSections[c.currentSection];state.explicitAttributes=true;
+        state.section.alignment=std::max(state.section.alignment,alignment);
+    }
+    record(a,c,start,end-start); c.incProgramOffset(end-start); return true;
 }

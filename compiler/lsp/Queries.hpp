@@ -77,8 +77,8 @@ class Query {
         contextReady = true;
         context.types = compilation.context.types;
         context.symbols = compilation.context.symbols;
-        for (size_t i = 1; i < context.symbols.size(); ++i) if (visible(context.symbols[i]))
-            context.symMap[{context.symbols[i].scope, context.symbols[i].name}] = i;
+        for (const auto& [key, id] : compilation.context.symMap) if (visible(context.symbols[id], key.first))
+            context.symMap[key] = id;
         for (const auto& [key, type] : context.types) {
             (void)key;
             if (auto* structure = dynamic_cast<StructDefinition*>(type.node); structure && ancestor(structure->scope, scope)) knownTypes.insert(structure->name);
@@ -93,11 +93,13 @@ class Query {
             child = context.scopeParents[child];
         }
     }
-    bool visible(const Symbol& symbol) const {
-        if (!ancestor(symbol.scope, scope)) return false;
-        if (symbol.kind != Symbol::Kind::Local && symbol.kind != Symbol::Kind::Parameter) return true;
-        if (symbol.ownerFunction != owner || !symbol.declaration) return false;
-        const auto& location = symbol.declaration->token;
+    bool visible(const Symbol& symbol, size_t bindingScope) const {
+        if (!ancestor(bindingScope, scope)) return false;
+        if (symbol.kind != Symbol::Kind::Local && symbol.kind != Symbol::Kind::Parameter &&
+            (symbol.kind != Symbol::Kind::Data || !bindingScope)) return true;
+        if (!symbol.declaration || (symbol.kind != Symbol::Kind::Data && symbol.ownerFunction != owner)) return false;
+        auto binding = compilation.context.bindingTokens.find({bindingScope, symbol.name});
+        const auto& location = binding == compilation.context.bindingTokens.end() ? symbol.declaration->token : binding->second;
         return snapshot.canonicalPath(location.sourceFile) == path && location.sourceOffset <= byte;
     }
     // Locate a postfix receiver/callee without interpreting its type. Balanced
@@ -162,7 +164,7 @@ public:
         size_t ownerScope = 0;
         for (size_t i = 1; i < compilation.context.symbols.size(); ++i) {
             auto* function = dynamic_cast<Function*>(compilation.context.symbols[i].declaration);
-            if (function && ancestor(function->body->scope, scope) && (!owner || ancestor(ownerScope, function->body->scope))) {
+            if (function && function->body && ancestor(function->body->scope, scope) && (!owner || ancestor(ownerScope, function->body->scope))) {
                 owner = i; ownerScope = function->body->scope;
             }
         }
@@ -182,6 +184,11 @@ public:
             auto base = evaluate(tokenCount - 1); if (!base) return result();
             Type type = base->type;
             if (type.kind == Type::Kind::Pointer) type = *type.element;
+            if (type.bitSequence) {
+                for (auto& field : type.bitSequence->fields) if (matches(field->name))
+                    items.push_back(item(field->name, snapshot.description(*field), 5, replacement));
+                return result();
+            }
             auto definition = context.types.find(type.name);
             if (type.kind != Type::Kind::Value || definition == context.types.end()) return result();
             if (auto* structure = dynamic_cast<StructDefinition*>(definition->second.node))
@@ -192,7 +199,10 @@ public:
         // wins, including when an outer type is shadowed by a local variable.
         std::set<std::string> seen;
         for (size_t current = scope;; current = context.scopeParents.at(current)) {
-            for (const auto& symbol : compilation.context.symbols) if (!symbol.name.empty() && symbol.scope == current && visible(symbol) && seen.insert(symbol.name).second && matches(symbol.name)) {
+            for (const auto& [key, id] : compilation.context.symMap) {
+                const auto& symbol = compilation.context.symbols[id];
+                if (symbol.name.empty() || key.first != current || !visible(symbol, current) ||
+                    !seen.insert(symbol.name).second || !matches(symbol.name)) continue;
                 auto detail = symbol.declaration ? snapshot.description(*symbol.declaration) : displayType(symbol.type) + " " + symbol.name;
                 items.push_back(item(symbol.name, detail, symbol.kind == Symbol::Kind::Function ? 3 : 6, replacement,
                                      symbol.kind == Symbol::Kind::Local || symbol.kind == Symbol::Kind::Parameter ? 0 : 1));
@@ -209,8 +219,8 @@ public:
             if (!current) break;
         }
         for (const auto* word : {"void", "char", "bool", "int8", "uint8", "int16", "uint16", "int32", "uint32", "float32", "int", "uint", "float",
-                                 "struct", "funcptr", "const", "sizeof", "if", "else", "for", "while", "switch", "case", "default", "break", "return", "import",
-                                 "__asm", "__interrupt", "__freestanding", "ADDRESS", "SECTION", "ALIGN", "NONE"})
+                                 "struct", "funcptr", "bitseq", "const", "static", "extern", "private", "sizeof", "if", "else", "for", "while", "switch", "case", "default", "break", "return", "import",
+                                 "__asm", "__interrupt", "__freestanding", "__entry", "ADDRESS", "SECTION", "DEFAULT", "ALIGN", "NONE"})
             if (matches(word) && seen.insert(word).second) {
                 auto entry = item(word, isBuiltinType(word) ? "builtin type" : "keyword", 14, replacement, 3);
                 if (std::string(word) == "sizeof") {
@@ -249,7 +259,8 @@ public:
                 const auto& type = signature->parameterDeclarations.size() == signature->parameters.size()
                     ? signature->parameterDeclarations[i] : signature->parameters[i];
                 label += displayType(type);
-                if (function && i < function->parameters.size()) label += " " + function->parameters[i]->name;
+                if (function && i < function->parameters.size() && !function->parameters[i]->name.empty())
+                    label += " " + function->parameters[i]->name;
                 size_t end = SourceText(label).position(label.size())["character"];
                 parameters.push_back({{"label", Json::array({start, end})}});
             }

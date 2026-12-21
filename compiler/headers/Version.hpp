@@ -2,7 +2,7 @@
 #define TKYC_VERSION_HPP
 
 namespace tky {
-inline constexpr char compilerVersion[] = "0.3.0";
+inline constexpr char compilerVersion[] = "0.8.0";
 }
 
 #endif

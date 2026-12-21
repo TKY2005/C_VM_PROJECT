@@ -1,6 +1,7 @@
 #include<Disassembler.hpp>
 
 #include<ISA_encoding_info.h>
+#include "../../shared/TkyFormat.hpp"
 
 #include<algorithm>
 #include<array>
@@ -14,12 +15,20 @@
 #include<map>
 #include<optional>
 #include<queue>
+#include<set>
 #include<sstream>
 #include<string>
 #include<utility>
 #include<vector>
 
 namespace {
+struct DecodedField {
+    size_t offset = 0, operand = 0;
+    uint32_t value = 0;
+    unsigned width = 4, accessWidth = 0;
+    bool memory = false, address = false;
+    std::string registers, memorySize;
+};
 struct DecodedInstruction {
     size_t offset = 0;
     size_t length = 0;
@@ -29,6 +38,8 @@ struct DecodedInstruction {
     std::vector<uint8_t> bytes;
     bool hasTarget = false;
     uint32_t target = 0;
+    std::vector<std::string> operandTexts;
+    std::vector<DecodedField> fields;
 };
 
 struct DecodedOperand {
@@ -162,7 +173,8 @@ bool isOperandless(uint8_t opcode)
         opcode == INS_EXT || opcode == INS_OUTS || opcode == INS_OUTSW ||
         opcode == INS_LENW || opcode == INS_IRET || opcode == INS_HLT ||
         opcode == INS_DBG || opcode == INS_CLRF || (opcode >= INS_CLC && opcode <= INS_SLI)
-        || opcode == INS_CLP || opcode == INS_SLP || opcode == INS_PSHALL || opcode == INS_POPALL;
+        || opcode == INS_CLP || opcode == INS_SLP || opcode == INS_PSHALL || opcode == INS_POPALL
+        || opcode == INS_SMODE || opcode == INS_AMODE;
 }
 
 bool isUnconditionalTerminator(uint8_t opcode)
@@ -199,6 +211,12 @@ bool hasControlTarget(uint8_t opcode)
         (opcode >= INS_JA && opcode <= INS_JBE) ||
         (opcode >= INS_CALA && opcode <= INS_CALBE) ||
         (opcode >= INS_JP && opcode <= INS_CALNP);
+}
+
+bool isCall(uint8_t opcode)
+{
+    return (opcode>=INS_CALL&&opcode<=INS_CALB)||(opcode>=INS_CALC&&opcode<=INS_CALNO)||
+        (opcode>=INS_CALA&&opcode<=INS_CALBE)||opcode==INS_CALP||opcode==INS_CALNP;
 }
 
 bool decodeInstruction(
@@ -286,6 +304,8 @@ bool decodeInstruction(
             }
         }
 
+        const auto registers = address;
+        const auto fieldOffset = cursor;
         uint32_t displacement = 0;
         if (displacementEnabled && !readValue(bytes, cursor, 4, displacement)) return false;
         if (displacementEnabled) {
@@ -308,6 +328,8 @@ bool decodeInstruction(
             memoryType == MEM16 ? "word" : "dword";
         const std::string rendered = std::string(sizeName) + "[" + address + "]";
         decoded.operands = rendered;
+        if(displacementEnabled) decoded.fields.push_back({fieldOffset,hasDestinationMemory?0u:1u,
+            displacement,4,memoryType==MEM8?1u:memoryType==MEM16?2u:4u,true,true,registers,sizeName});
     }
 
     if (destinationType == NUMBER || sourceType == NUMBER) {
@@ -317,18 +339,25 @@ bool decodeInstruction(
             if (inheritedType == REG8 || inheritedType == MEM8) immediateSize = 1;
             else if (inheritedType == REG16 || inheritedType == MEM16) immediateSize = 2;
         }
+        const auto fieldOffset = cursor;
         uint32_t immediate = 0;
         if (!readValue(bytes, cursor, immediateSize, immediate)) return false;
         (destinationType == NUMBER ? destination : source).value = immediate;
+        decoded.fields.push_back({fieldOffset,destinationType==NUMBER?0u:1u,immediate,unsigned(immediateSize),0,
+            false,opcode==INS_LA || (singleOperand&&hasControlTarget(opcode)),{}, {}});
+        if(singleOperand&&hasControlTarget(opcode)){decoded.hasTarget=true;decoded.target=immediate;}
     }
     const bool hasSymbol = (singleOperand && destinationType == UNKNOWN) ||
         (!singleOperand && destinationType != UNKNOWN && sourceType == UNKNOWN);
     if (hasSymbol) {
+        const auto fieldOffset = cursor;
         uint32_t symbol = 0;
         if (!readValue(bytes, cursor, 4, symbol)) return false;
         (singleOperand ? destination : source).value = symbol;
         decoded.hasTarget = hasControlTarget(opcode);
         decoded.target = symbol;
+        decoded.fields.push_back({fieldOffset,singleOperand?0u:1u,symbol,4,
+            opcode==INS_LA||hasControlTarget(opcode)?0u:4u,false,true,{}, {}});
     }
 
     std::vector<std::string> operands;
@@ -339,6 +368,7 @@ bool decodeInstruction(
     if (hasSourceMemory) {
         operands.back() = decoded.operands;
     }
+    decoded.operandTexts = operands;
     decoded.operands.clear();
     for (size_t i = 0; i < operands.size(); ++i) {
         if (i != 0) decoded.operands += ", ";
@@ -350,139 +380,9 @@ bool decodeInstruction(
     return true;
 }
 
-std::string addressText(size_t offset)
-{
-    std::ostringstream result;
-    result << std::uppercase << std::hex << std::setw(8) << std::setfill('0')
-           << static_cast<uint32_t>(offset);
-    return result.str();
-}
-
 bool isStringByte(uint8_t byte)
 {
     return byte >= 0x20 && byte <= 0x7e;
-}
-
-std::string quoteString(const std::vector<uint8_t>& bytes, size_t begin, size_t end)
-{
-    std::string result = "\"";
-    for (size_t i = begin; i < end; ++i) {
-        const char value = static_cast<char>(bytes[i]);
-        if (value == '"' || value == '\\') result += '\\';
-        result += value;
-    }
-    return result + '"';
-}
-
-std::string formatData(
-    const std::vector<uint8_t>& bytes,
-    size_t begin,
-    size_t end,
-    uint32_t imageBase,
-    const std::string& dataPrefix
-)
-{
-    size_t width = 1;
-    if ((end - begin) % 4 == 0) {
-        bool looksLikeDwordData = true;
-        for (size_t i = begin; i < end; i += 4) {
-            uint32_t value = 0;
-            for (size_t j = 0; j < 4; ++j) value = (value << 8) | bytes[i + j];
-            const uint64_t imageEnd = static_cast<uint64_t>(imageBase) + bytes.size();
-            if (value != 0 && value > bytes.size() &&
-                (value < imageBase || value >= imageEnd)) {
-                looksLikeDwordData = false;
-                break;
-            }
-        }
-        if (looksLikeDwordData) width = 4;
-    }
-    if (width == 1) {
-        if ((begin % 4) == 0 && (end - begin) % 4 == 0) width = 4;
-        else if ((begin % 2) == 0 && (end - begin) % 2 == 0) width = 2;
-    }
-
-    bool hasString = false;
-    for (size_t i = begin; i < end;) {
-        size_t runEnd = i;
-        while (runEnd < end && isStringByte(bytes[runEnd])) ++runEnd;
-        if (runEnd - i >= 4) hasString = true;
-        i = runEnd == i ? i + 1 : runEnd;
-    }
-    if (hasString) width = 1;
-
-    const char* directive = width == 1 ? "b" : width == 2 ? "w" : "dw";
-    std::string result = dataPrefix + "def" + std::string(directive) + " ";
-    const size_t continuationIndent = result.size();
-    size_t elementCount = 0;
-    const auto appendElement = [&](const std::string& element) {
-        if (elementCount != 0) {
-            if (elementCount % 6 == 0) {
-                result += ",\n";
-                result.append(continuationIndent, ' ');
-            } else {
-                result += ", ";
-            }
-        }
-        result += element;
-        ++elementCount;
-    };
-    for (size_t i = begin; i < end;) {
-        size_t runEnd = i;
-        while (runEnd < end && isStringByte(bytes[runEnd])) ++runEnd;
-        if (runEnd - i >= 4) {
-            appendElement(quoteString(bytes, i, runEnd));
-            i = runEnd;
-            continue;
-        }
-
-        size_t valueEnd = std::min(end, i + width);
-        uint32_t value = 0;
-        for (size_t j = i; j < valueEnd; ++j) value = (value << 8) | bytes[j];
-        appendElement(hexDataValue(value, width));
-        i = valueEnd;
-    }
-    return result;
-}
-
-bool isDwordDataValue(
-    const std::vector<uint8_t>& bytes,
-    size_t offset,
-    uint32_t imageBase
-)
-{
-    uint32_t value = 0;
-    for (size_t i = 0; i < 4; ++i) value = (value << 8) | bytes[offset + i];
-    const uint64_t imageEnd = static_cast<uint64_t>(imageBase) + bytes.size();
-    return value == 0 || value <= bytes.size() ||
-        (value >= imageBase && value < imageEnd);
-}
-
-void writeDataSegment(
-    const std::vector<uint8_t>& bytes,
-    size_t begin,
-    size_t end,
-    uint32_t imageBase,
-    size_t& dataIndex,
-    std::ostream& output
-)
-{
-    if (begin == end) return;
-    size_t dwordEnd = begin;
-    while (dwordEnd + 4 <= end &&
-           isDwordDataValue(bytes, dwordEnd, imageBase)) {
-        dwordEnd += 4;
-    }
-    if (dwordEnd > begin && dwordEnd < end) {
-        writeDataSegment(bytes, begin, dwordEnd, imageBase, dataIndex, output);
-        writeDataSegment(bytes, dwordEnd, end, imageBase, dataIndex, output);
-        return;
-    }
-
-    std::ostringstream dataPrefix;
-    dataPrefix << "<data_" << dataIndex++ << " @0x"
-               << addressText(imageBase + static_cast<uint32_t>(begin)) << "> ";
-    output << formatData(bytes, begin, end, imageBase, dataPrefix.str()) << '\n';
 }
 
 void decodeReachable(
@@ -623,6 +523,353 @@ std::vector<size_t> promoteLinearIslands(
         }
     }
     return islandStarts;
+}
+
+struct ListingRow {
+    size_t offset = 0;
+    std::string text;
+    std::vector<uint8_t> bytes;
+    bool instruction = false;
+};
+struct ListingSection {
+    std::string name;
+    uint32_t fileOffset = 0;
+    std::vector<uint8_t> bytes;
+    uint32_t memorySize = 0;
+    std::optional<uint32_t> address;
+    bool executable = false, stringTable = false;
+    int addressSpace = -1; // -1 absolute/object, 0 CS, 1 DS
+    std::map<size_t,std::vector<std::string>> labels;
+    std::set<std::string> rootLabels;
+    std::map<size_t,unsigned> widths;
+    std::map<size_t,std::string> references;
+    std::vector<std::pair<size_t,size_t>> dataRanges;
+    std::map<size_t,DecodedInstruction> instructions;
+    std::vector<ListingRow> rows;
+};
+
+std::string displayName(const std::string& name)
+{
+    std::string result;
+    for(unsigned char c:name) {
+        if(c<32 || c==127) result += "\\x"+hexDataValue(c,1).substr(2);
+        else result += char(c);
+    }
+    return result;
+}
+
+std::string stringText(const std::vector<uint8_t>& bytes,size_t begin,size_t end)
+{
+    std::string result="\"";
+    for(size_t i=begin;i<end;++i) {
+        const char c=char(bytes[i]);
+        if(c=='"'||c=='\\') {result+='\\';result+=c;}
+        else if(c=='\n') result+="\\n";
+        else if(c=='\r') result+="\\r";
+        else if(c=='\t') result+="\\t";
+        else result+=c;
+    }
+    return result+'"';
+}
+
+// Returns the end of a conservative printable UTF-8 run, excluding its terminator.
+size_t stringEnd(const std::vector<uint8_t>& bytes,size_t begin,size_t end,bool names=false)
+{
+    size_t cursor=begin, characters=0;
+    while(cursor<end) {
+        auto c=bytes[cursor];
+        if((c>=32&&c<=126)||c=='\n'||c=='\r'||c=='\t') {++cursor;++characters;continue;}
+        if(c<0xc2 || c>0xf4) break;
+        const size_t length=c<0xe0?2:c<0xf0?3:4;
+        if(length>end-cursor || !tkyo::validUtf8(bytes,cursor,cursor+length)) break;
+        // Exclude C1 control characters, even though their encoding is valid UTF-8.
+        if(c==0xc2 && bytes[cursor+1]<0xa0) break;
+        cursor+=length;++characters;
+    }
+    const bool terminated=cursor<end&&bytes[cursor]==0;
+    return characters >= 4 || (terminated&&characters >= (names?1u:2u)) ? cursor : begin;
+}
+
+void dataRows(ListingSection& section,size_t begin,size_t end)
+{
+    size_t cursor=begin;
+    while(cursor<end) {
+        const auto hintAtStart=section.widths.find(cursor);
+        auto activeHint=section.widths.upper_bound(cursor);
+        unsigned hintedWidth=0;
+        if(activeHint!=section.widths.begin()) {
+            --activeHint;
+            if(activeHint->first>=begin)hintedWidth=activeHint->second;
+        }
+        auto textEnd=stringEnd(section.bytes,cursor,end,section.stringTable);
+        if(section.references.count(cursor)||(hintAtStart!=section.widths.end()&&hintAtStart->second>1)||
+           (hintedWidth>1&&textEnd-cursor<4))textEnd=cursor;
+        if(textEnd>cursor) {
+            size_t chunkEnd=std::min(textEnd,cursor+48);
+            // Do not split a multibyte UTF-8 character across rows.
+            while(chunkEnd<textEnd&&(section.bytes[chunkEnd]&0xc0)==0x80)--chunkEnd;
+            size_t storedEnd=chunkEnd;
+            std::string text="defb "+stringText(section.bytes,cursor,chunkEnd);
+            if(chunkEnd==textEnd && storedEnd<end&&section.bytes[storedEnd]==0) {text+=", 0x00";++storedEnd;}
+            section.rows.push_back({cursor,text,{section.bytes.begin()+cursor,section.bytes.begin()+storedEnd},false});
+            cursor=storedEnd;continue;
+        }
+        unsigned width=1;
+        if(hintedWidth) width=hintedWidth;
+        else if(!section.stringTable) {
+            if(cursor%4==0&&(end-cursor)%4==0) width=4;
+            else if(cursor%2==0&&(end-cursor)%2==0) width=2;
+        }
+        if(width>end-cursor)width=1;
+        const size_t rowBegin=cursor;
+        const auto directive=width==4?"defdw ":width==2?"defw ":"defb ";
+        std::string text=directive;
+        unsigned count=0;
+        while(cursor+width<=end && count<6) {
+            if(count && (section.labels.count(cursor)||section.widths.count(cursor)||
+                (!hintedWidth&&stringEnd(section.bytes,cursor,end,section.stringTable)>cursor))) break;
+            if(count)text+=", ";
+            auto reference=section.references.find(cursor);
+            if(width==4&&reference!=section.references.end())text+=reference->second;
+            else text+=hexDataValue(tkyo::get(section.bytes,cursor,width),width);
+            cursor+=width;++count;
+        }
+        section.rows.push_back({rowBegin,text,{section.bytes.begin()+rowBegin,section.bytes.begin()+cursor},false});
+    }
+}
+
+std::string joinedOperands(const std::vector<std::string>& operands)
+{
+    std::string result;
+    for(const auto& operand:operands){if(!result.empty())result+=", ";result+=operand;}
+    return result;
+}
+
+std::string instructionText(const DecodedInstruction& instruction,const ListingSection& section,
+                            const std::vector<ListingSection>& all,bool object)
+{
+    auto operands=instruction.operandTexts;
+    for(const auto& field:instruction.fields) {
+        std::string name;
+        auto reference=section.references.find(field.offset);
+        if(reference!=section.references.end())name=reference->second;
+        else if(!object&&field.address&&field.width==4) {
+            const int group=field.memory?(field.registers.find("cs")!=std::string::npos?0:1):
+                (instruction.hasTarget?0:-1);
+            for(const auto& target:all)if((target.addressSpace<0||(group>=0&&target.addressSpace==group))&&target.address&&field.value>=*target.address&&
+                uint64_t(field.value)<uint64_t(*target.address)+target.memorySize) {
+                name=target.name+"+"+hexDataValue(field.value-*target.address,4);break;
+            }
+        }
+        if(name.empty()||field.operand>=operands.size())continue;
+        if(field.memory)operands[field.operand]=field.memorySize+"["+(field.registers.empty()?std::string{}:field.registers+" + ")+name+"]";
+        else operands[field.operand]=name;
+    }
+    const auto text=joinedOperands(operands);
+    return instruction.mnemonic+(text.empty()?std::string{}:" "+text);
+}
+
+void populateRows(ListingSection& section,const std::vector<ListingSection>& all,bool object,
+                  bool suppliedInstructions=false)
+{
+    if(!suppliedInstructions&&section.executable) {
+        size_t offset=0;
+        while(offset<section.bytes.size()) {
+            size_t boundary=section.bytes.size();bool data=false;
+            for(const auto& range:section.dataRanges) {
+                if(offset>=range.first&&offset<range.second){boundary=range.second;data=true;break;}
+                if(range.first>offset)boundary=std::min(boundary,range.first);
+            }
+            if(data){offset=boundary;continue;}
+            DecodedInstruction decoded;
+            if(decodeInstruction(section.bytes,offset,decoded)&&decoded.length<=boundary-offset) {
+                section.instructions.emplace(offset,std::move(decoded));offset+=section.instructions.at(offset).length;
+            } else ++offset;
+        }
+    }
+    size_t offset=0;
+    while(offset<section.bytes.size()) {
+        auto instruction=section.instructions.find(offset);
+        if(instruction!=section.instructions.end()) {
+            const auto& decoded=instruction->second;
+            section.rows.push_back({offset,instructionText(decoded,section,all,object),decoded.bytes,true});
+            offset+=decoded.length;
+        } else {
+            size_t end=section.bytes.size();auto next=section.instructions.upper_bound(offset);
+            if(next!=section.instructions.end())end=next->first;
+            auto label=section.labels.upper_bound(offset);if(label!=section.labels.end())end=std::min(end,label->first);
+            dataRows(section,offset,end);offset=end;
+        }
+    }
+    if(section.memorySize>section.bytes.size()) {
+        size_t begin=section.bytes.size();
+        while(begin<section.memorySize) {
+            auto next=section.labels.upper_bound(begin);
+            const size_t end=next==section.labels.end()?section.memorySize:std::min<size_t>(next->first,section.memorySize);
+            section.rows.push_back({begin,"resb "+hexDataValue(uint32_t(end-begin),4)+" ; zero-initialized, no file bytes",{},false});begin=end;
+        }
+    }
+}
+
+void writeListing(const std::vector<ListingSection>& sections,std::ostream& output)
+{
+    for(const auto& section:sections) {
+        output<<"\nsection "<<displayName(section.name)<<" <"
+              <<(section.addressSpace==0?"CS:":section.addressSpace==1?"DS:":"")
+              <<hexDataValue(section.address.value_or(section.fileOffset),4)<<">\n";
+        size_t instructionWidth=0;
+        size_t instructionAddressWidth=0;
+        const auto orderedLabels=[&](size_t offset) {
+            auto found=section.labels.find(offset);
+            if(found==section.labels.end())return std::vector<std::string>{};
+            auto labels=found->second;
+            if(section.executable)std::stable_partition(labels.begin(),labels.end(),
+                [&](const std::string& name){return section.rootLabels.count(name)!=0;});
+            return labels;
+        };
+        const auto instructionAddress=[&](const std::string& name,size_t symbolOffset,size_t offset) {
+            return "<"+displayName(name)+" + "+hexDataValue(uint32_t(offset-symbolOffset),4)+">:";
+        };
+        std::vector<std::pair<std::string,size_t>> rowSymbols;
+        std::pair<std::string,size_t> currentSymbol{section.name,0};
+        for(const auto& row:section.rows) {
+            const auto labels=orderedLabels(row.offset);
+            if(!labels.empty())currentSymbol={labels.back(),row.offset};
+            rowSymbols.push_back(currentSymbol);
+            if(row.instruction) {
+                instructionWidth=std::max(instructionWidth,row.text.size());
+                instructionAddressWidth=std::max(instructionAddressWidth,
+                    instructionAddress(currentSymbol.first,currentSymbol.second,row.offset).size());
+            }
+        }
+        unsigned bodyDepth=1;
+        bool haveLabel=false;
+        const auto writeLabels=[&](size_t offset) {
+            const auto labels=orderedLabels(offset);
+            if(labels.empty())return;
+            const bool root=!section.executable||!haveLabel||std::any_of(labels.begin(),labels.end(),
+                [&](const std::string& name){return section.rootLabels.count(name)!=0;});
+            unsigned depth=root?0:1;
+            for(const auto& label:labels)output<<std::string(6*depth++,' ')<<"<"<<displayName(label)<<" @ "
+                <<hexDataValue(section.address.value_or(section.fileOffset)+uint32_t(offset),4)<<">\n";
+            bodyDepth=depth;haveLabel=true;
+        };
+        for(size_t i=0;i<section.rows.size();++i) {
+            const auto& row=section.rows[i];
+            writeLabels(row.offset);
+            output<<std::string(bodyDepth*6,' ');
+            if(row.instruction) {
+                const auto address=instructionAddress(rowSymbols[i].first,rowSymbols[i].second,row.offset);
+                output<<address<<std::string(instructionAddressWidth-address.size()+6,' ');
+            } else output<<displayName(section.name)<<" + "<<hexDataValue(uint32_t(row.offset),4)<<":      ";
+            output<<row.text;
+            if(row.instruction&&!row.bytes.empty()) {
+                output<<std::string(instructionWidth-row.text.size()+3,' ');
+                for(size_t i=0;i<row.bytes.size();++i){if(i)output<<' ';output<<hexDataValue(row.bytes[i],1);}
+            }
+            output<<'\n';
+        }
+        writeLabels(section.memorySize);
+    }
+}
+
+std::string symbolExpression(const tkyo::Symbol& symbol,int32_t addend)
+{
+    auto name=displayName(symbol.name);
+    if(addend>0)name+=" + "+hexValue(uint32_t(addend));
+    else if(addend<0)name+=" - "+hexValue(uint32_t(-int64_t(addend)));
+    return name;
+}
+
+std::vector<ListingSection> objectListing(const tkyo::ObjectFile& object,const tkyo::Bytes& file)
+{
+    std::vector<ListingSection> sections;
+    for(const auto& input:object.sections) {
+        ListingSection section;section.name=input.name;section.bytes=input.bytes;
+        section.fileOffset=tkyo::get(file,uint64_t(tkyo::get(file,12))+uint64_t(sections.size())*tkyo::SectionSize+4);
+        section.memorySize=(input.flags&tkyo::Alloc)?input.memorySize:uint32_t(input.bytes.size());
+        section.executable=(input.flags&tkyo::Exec)!=0;section.stringTable=input.type==tkyo::Strtab;
+        sections.push_back(std::move(section));
+    }
+    for(const auto& symbol:object.symbols)if(symbol.section<object.sections.size()&&(symbol.info&15)!=tkyo::SectionSymbol) {
+        auto& section=sections[symbol.section];section.labels[symbol.value].push_back(symbol.name);
+        if(section.executable&&((symbol.info&15)==tkyo::Function||
+            ((symbol.info&tkyo::Global)&&(symbol.info&15)==tkyo::Notype)))section.rootLabels.insert(symbol.name);
+    }
+    for(size_t i=0;i<sections.size();++i) {
+        if(!sections[i].executable)continue;
+        for(const auto& symbol:object.symbols)if(symbol.section==i&&(symbol.info&15)==tkyo::Object&&symbol.value<sections[i].bytes.size()) {
+            auto next=sections[i].labels.upper_bound(symbol.value);
+            const size_t end=next==sections[i].labels.end()?sections[i].bytes.size():std::min<size_t>(next->first,sections[i].bytes.size());
+            sections[i].dataRanges.emplace_back(symbol.value,end);
+        }
+    }
+    for(const auto& relocation:object.relocations) {
+        const auto& symbol=object.symbols[relocation.symbol];
+        sections[relocation.section].references[relocation.offset]=symbolExpression(symbol,relocation.addend);
+        sections[relocation.section].widths[relocation.offset]=4;
+    }
+    // Memory access widths provide stronger hints than data alignment alone.
+    for(size_t i=0;i<sections.size();++i)if(sections[i].executable) {
+        for(size_t offset=0;offset<sections[i].bytes.size();) {
+            DecodedInstruction instruction;
+            if(!decodeInstruction(sections[i].bytes,offset,instruction)){++offset;continue;}
+            for(const auto& field:instruction.fields) {
+                auto reloc=std::find_if(object.relocations.begin(),object.relocations.end(),[&](const tkyo::Relocation& r){return r.section==i&&r.offset==field.offset;});
+                if(reloc==object.relocations.end())continue;
+                const auto& symbol=object.symbols[reloc->symbol];const int64_t target=int64_t(symbol.value)+reloc->addend;
+                if(symbol.section>=sections.size())continue;
+                if(isCall(instruction.opcode)&&!field.memory&&reloc->addend==0&&sections[symbol.section].executable)
+                    sections[symbol.section].rootLabels.insert(symbol.name);
+                if(field.accessWidth&&target>=0&&uint64_t(target)<sections[symbol.section].bytes.size())
+                    sections[symbol.section].widths[size_t(target)]=field.accessWidth;
+            }
+            offset+=instruction.length;
+        }
+    }
+    for(size_t i=0;i<sections.size();++i) {
+        auto& section=sections[i];const auto type=object.sections[i].type;
+        if(type==tkyo::Symtab) {
+            for(size_t n=0;n<object.symbols.size();++n) {
+                const auto& symbol=object.symbols[n];
+                const auto location=symbol.section==tkyo::Undefined?"UNDEFINED":symbol.section==tkyo::Absolute?"ABSOLUTE":displayName(sections[symbol.section].name);
+                static const char* kinds[]={"NOTYPE","FUNCTION","OBJECT","SECTION"};
+                const auto text="symbol["+std::to_string(n)+"] "+displayName(symbol.name)+" "+location+" "+hexDataValue(symbol.value,4)+" "+((symbol.info&tkyo::Global)?"GLOBAL ":"LOCAL ")+kinds[symbol.info&15];
+                section.rows.push_back({n*tkyo::SymbolSize,text,{section.bytes.begin()+n*tkyo::SymbolSize,section.bytes.begin()+(n+1)*tkyo::SymbolSize},false});
+            }
+        } else if(type==tkyo::Reloc) {
+            for(size_t n=0;n<object.relocations.size();++n) {
+                const auto& r=object.relocations[n];
+                const auto text=std::string(r.type==tkyo::SegOff32?"SEGOFF32 ":"ABS32 ")+displayName(sections[r.section].name)+"+"+hexDataValue(r.offset,4)+" -> "+symbolExpression(object.symbols[r.symbol],r.addend);
+                section.rows.push_back({n*tkyo::RelocationSize,text,{section.bytes.begin()+n*tkyo::RelocationSize,section.bytes.begin()+(n+1)*tkyo::RelocationSize},false});
+            }
+        } else populateRows(section,sections,true);
+    }
+    return sections;
+}
+
+std::vector<ListingSection> executableListing(const tkyo::ExecutableFile& executable)
+{
+    std::vector<ListingSection> sections;std::map<std::string,unsigned> counts;
+    for(const auto& input:executable.regions) {
+        std::string stem=(input.permissions&4)?".code":input.bytes.empty()&&input.memorySize?".bss":(input.permissions&2)?".data":(input.permissions&1)?".rodata":".section";
+        const auto count=counts[stem]++;ListingSection section;section.name=stem+(count?"_"+std::to_string(count):std::string{});
+        section.bytes=input.bytes;section.memorySize=input.memorySize;section.address=input.address;section.executable=(input.permissions&4)!=0;
+        if(executable.segmented)section.addressSpace=section.executable?0:1;
+        if(section.executable&&executable.entry>=input.address&&uint64_t(executable.entry)<uint64_t(input.address)+input.bytes.size())section.labels[executable.entry-input.address].push_back("entry");
+        sections.push_back(std::move(section));
+    }
+    for(auto& section:sections)if(section.executable) {
+        for(size_t offset=0;offset<section.bytes.size();) {
+            DecodedInstruction instruction;
+            if(!decodeInstruction(section.bytes,offset,instruction)){++offset;continue;}
+            for(const auto& field:instruction.fields)if(field.accessWidth)for(auto& target:sections)
+                if((target.addressSpace<0||target.addressSpace==(field.registers.find("cs")!=std::string::npos?0:1))&&field.value>=*target.address&&uint64_t(field.value)<uint64_t(*target.address)+target.bytes.size())target.widths[field.value-*target.address]=field.accessWidth;
+            offset+=instruction.length;
+        }
+    }
+    for(auto& section:sections)populateRows(section,sections,false);
+    return sections;
 }
 
 int writeDisassembly(
@@ -803,95 +1050,31 @@ int writeDisassembly(
         functionLabels.emplace(functionOffsets[i], i);
     }
 
-    size_t maxByteColumn = 0;
-    for (const auto& entry : instructions) {
-        maxByteColumn = std::max(maxByteColumn, entry.second.bytes.size() * 3 - 1);
+    ListingSection section;
+    section.name=".flat"; section.bytes=bytes; section.memorySize=tkyo::checked(bytes.size());
+    section.address=imageBase; section.executable=true; section.instructions=std::move(instructions);
+    for(const auto& label:functionLabels) {
+        const auto name="func_"+std::to_string(label.second);
+        section.labels[label.first].push_back(name);
+        if(label.first==0||std::find(inferredFunctions.begin(),inferredFunctions.end(),label.first)!=inferredFunctions.end())
+            section.rootLabels.insert(name);
     }
-    std::map<size_t, std::string> labelsAt;
-    for (const auto& label : functionLabels) {
-        labelsAt[label.first] =
-            "<func_" + std::to_string(label.second) + " @0x" +
-            addressText(imageBase + static_cast<uint32_t>(label.first)) + ">";
+    for(const auto& entry:section.instructions) {
+        for(const auto& field:entry.second.fields) {
+            if(field.accessWidth&&field.value>=imageBase&&uint64_t(field.value)-imageBase<bytes.size())
+                section.widths[field.value-imageBase]=field.accessWidth;
+            if(entry.second.hasTarget&&field.address&&field.value>=imageBase) {
+                auto target=functionLabels.find(field.value-imageBase);
+                if(target!=functionLabels.end())section.references[field.offset]="func_"+std::to_string(target->second);
+                if(target!=functionLabels.end()&&isCall(entry.second.opcode))
+                    for(const auto& label:section.labels.at(target->first))section.rootLabels.insert(label);
+            }
+        }
     }
+    std::vector<ListingSection> sections; sections.push_back(std::move(section));
+    populateRows(sections.front(),sections,false,true);
+    writeListing(sections,output);
 
-    size_t offset = 0;
-    size_t dataIndex = 0;
-    while (offset < bytes.size()) {
-        const auto label = labelsAt.find(offset);
-        if (label != labelsAt.end()) {
-            output << label->second << '\n';
-        }
-
-        const auto instruction = instructions.find(offset);
-        if (instruction != instructions.end()) {
-            const DecodedInstruction& decoded = instruction->second;
-            std::ostringstream byteColumn;
-            for (size_t i = 0; i < decoded.bytes.size(); ++i) {
-                if (i != 0) byteColumn << ' ';
-                byteColumn << std::uppercase << std::hex << std::setw(2) << std::setfill('0')
-                           << static_cast<unsigned int>(decoded.bytes[i]);
-            }
-            const std::string byteText = byteColumn.str();
-            output << addressText(imageBase + static_cast<uint32_t>(offset)) << ":\t" << byteText
-                   << std::string(maxByteColumn - byteText.size() + 3, ' ')
-                   << decoded.mnemonic;
-            if (!decoded.operands.empty()) {
-                std::string operands = decoded.operands;
-                if (decoded.hasTarget) {
-                    const size_t targetOffset = decoded.target >= imageBase
-                        ? static_cast<size_t>(decoded.target - imageBase) : bytes.size();
-                    const auto targetLabel = labelsAt.find(targetOffset);
-                    if (targetLabel != labelsAt.end()) {
-                        const uint32_t value = decoded.target;
-                        const std::string raw = hexValue(static_cast<uint32_t>(value));
-                        const size_t position = operands.find(raw);
-                        if (position != std::string::npos) {
-                            operands.replace(position, raw.size(), targetLabel->second);
-                        }
-                    }
-                }
-                output << ' ' << operands;
-            }
-            output << '\n';
-            offset += decoded.length;
-            continue;
-        }
-
-        const size_t dataBegin = offset;
-        while (offset < bytes.size() && !codeBytes[offset]) ++offset;
-        if (offset == dataBegin) {
-            ++offset;
-            continue;
-        }
-        const auto emitData = [&](size_t begin, size_t end) {
-            writeDataSegment(bytes, begin, end, imageBase, dataIndex, output);
-        };
-        size_t segmentStart = dataBegin;
-        size_t cursor = dataBegin;
-        while (cursor < offset) {
-            if (!isStringByte(bytes[cursor])) {
-                ++cursor;
-                continue;
-            }
-            size_t stringEnd = cursor;
-            while (stringEnd < offset && isStringByte(bytes[stringEnd])) ++stringEnd;
-            if (stringEnd - cursor < 4) {
-                cursor = stringEnd;
-                continue;
-            }
-            emitData(segmentStart, cursor);
-            size_t dataStringEnd = stringEnd;
-            while (dataStringEnd < offset && dataStringEnd - stringEnd < 2 &&
-                   (bytes[dataStringEnd] == 0 || bytes[dataStringEnd] == '\n' ||
-                    bytes[dataStringEnd] == '\r')) {
-                ++dataStringEnd;
-            }
-            emitData(cursor, dataStringEnd);
-            cursor = dataStringEnd;
-            segmentStart = cursor;
-        }
-        emitData(segmentStart, offset);
-    }
     return output ? 0 : -1;
 }
 }
@@ -902,24 +1085,34 @@ int disassembleBinary(
     const std::optional<uint32_t>& imageBase
 )
 {
-    std::ifstream source(sourceFile, std::ios::binary);
-    if (!source.is_open()) {
-        std::cerr << "Unable to open binary input file: " << sourceFile << '\n';
-        return -1;
+    try {
+        tkyo::require(!tkyo::sameFile(sourceFile,destinationFile),"input and disassembly output files must differ");
+        const auto bytes=tkyo::readFile(sourceFile);
+        const auto magic=bytes.size()>=4?tkyo::get(bytes,0):0;
+        const bool object=magic==0x544b594f, executable=magic==0x544b5900;
+        tkyo::require(!imageBase || (!object&&!executable),"--base is only valid for flat images; structured addresses come from metadata");
+        std::ostringstream listing;
+        listing<<"Disassembled by TKY assembler V"<<tkyasm::Version<<'\n'
+               <<"file type: "<<(object?"TKYO object":executable?"TKY executable":"flat image")<<'\n'
+               <<"file version: "<<((object||executable)&&bytes.size()>=8?"V"+std::to_string(tkyo::get(bytes,4,2))+".0":"N/A")<<'\n'
+               <<"file size: "<<bytes.size()<<" bytes\n";
+        if(object) {
+            const auto decoded=tkyo::decodeObject(bytes,sourceFile);
+            listing<<"object entry symbol: "<<(decoded.entrySymbol == tkyo::NoEntrySymbol ? "none" : decoded.symbols[decoded.entrySymbol].name)<<'\n';
+            writeListing(objectListing(decoded,bytes),listing);
+        } else if(executable) {
+            const auto decoded=tkyo::decodeExecutable(bytes);
+            listing<<"addressing: "<<(decoded.segmented?"segmented (DS = SS)":"absolute")<<'\n';
+            listing<<"entry point: "<<(decoded.segmented?"CS:":"")<<hexDataValue(decoded.entry,4)<<'\n';
+            writeListing(executableListing(decoded),listing);
+        } else if(writeDisassembly(bytes,listing,imageBase)!=0) throw std::runtime_error("failed to disassemble flat image");
+        const auto text=listing.str();
+        std::ofstream destination(std::filesystem::u8path(destinationFile));
+        tkyo::require(bool(destination),"cannot open disassembly output: "+destinationFile);
+        destination<<text;
+        tkyo::require(bool(destination),"failed to write disassembly output: "+destinationFile);
+        return 0;
+    } catch(const std::exception& error) {
+        std::cerr<<"Disassembly failed: "<<error.what()<<'\n'; return -1;
     }
-    std::istreambuf_iterator<char> sourceBegin(source);
-    std::istreambuf_iterator<char> sourceEnd;
-    std::vector<uint8_t> bytes(sourceBegin, sourceEnd);
-
-    std::ofstream destination(destinationFile);
-    if (!destination.is_open()) {
-        std::cerr << "Unable to open disassembly output file: " << destinationFile << '\n';
-        return -1;
-    }
-    if (writeDisassembly(bytes, destination, imageBase) != 0 || !destination) {
-        std::cerr << "Failed while writing disassembly output file: "
-                  << destinationFile << '\n';
-        return -1;
-    }
-    return 0;
 }

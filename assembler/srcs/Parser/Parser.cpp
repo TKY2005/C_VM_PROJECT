@@ -112,6 +112,28 @@ std::unique_ptr<ParseResult> Parser::parse() {
 }
 
 std::unique_ptr<ParseObject> Parser::line() {
+    if (current().tokenstr == "entry") {
+        advance();
+        if (isAtEndOfLine()) parseError("expected an entry symbol name");
+        const auto token = advance();
+        if (token.maintype != MainType::SYM && token.maintype != MainType::DECL) parseError("expected an entry symbol name");
+        auto name = token.tokenstr; if (!name.empty() && name[0] == '.') name.erase(0, 1);
+        if (!isAtEndOfLine()) parseError("unexpected token in entry directive");
+        return std::make_unique<DirEntry>(std::move(name));
+    }
+    if (current().tokenstr == "global" || current().tokenstr == "extern") {
+        const bool imported = advance().tokenstr == "extern";
+        std::vector<std::string> names;
+        do {
+            auto token = advance();
+            if (token.maintype != MainType::SYM && token.maintype != MainType::DECL) parseError("expected a symbol name");
+            auto name = token.tokenstr; if (!name.empty() && name[0] == '.') name.erase(0, 1);
+            names.push_back(std::move(name));
+        } while (matchAndAdvance({MainType::COMMA}));
+        if (!isAtEndOfLine()) parseError("unexpected token in linkage declaration");
+        return std::make_unique<Linkage>(imported, std::move(names));
+    }
+    if (current().tokenstr == "align") { advance(); return std::make_unique<DirAlign>(expression()); }
     
     if (check(MainType::INS)) return instruction();
 
@@ -195,15 +217,32 @@ std::unique_ptr<ParseObject> Parser::parseOrg() {
 
 std::unique_ptr<ParseObject> Parser::parseSection() {
     Token name = advance();
-    if (name.maintype != MainType::SYM) return nullptr; // TODO: throw a parse error.
-    return std::unique_ptr<ParseObject>(new DirSection(name.tokenstr));
+    if (name.maintype != MainType::SYM && name.maintype != MainType::DECL) parseError("expected section name");
+    auto section = std::make_unique<DirSection>(name.tokenstr);
+    // The tokenizer emits each dotted component separately. Keep a contiguous
+    // qualified section name intact (e.g. .code.print) without swallowing attributes.
+    Token tail = name;
+    while(!isAtEndOfLine() && current().maintype == MainType::DECL &&
+          current().row == tail.row && current().column == tail.column + int(tail.tokenstr.size())) {
+        tail = advance(); section->name += tail.tokenstr;
+    }
+    while (!isAtEndOfLine()) {
+        if (!matchAndAdvance({MainType::COMMA})) parseError("expected ',' before section attribute");
+        section->attributes.push_back(advance().tokenstr);
+    }
+    return section;
 }
+
+std::any Linkage::accept(NodeVisitor& visitor, AsmContext& context) { return visitor.visit(*this, context); }
+std::any DirEntry::accept(NodeVisitor& visitor, AsmContext& context) { return visitor.visit(*this, context); }
+std::any DirAlign::accept(NodeVisitor& visitor, AsmContext& context) { return visitor.visit(*this, context); }
 
 std::unique_ptr<ParseObject> Parser::parseTimes() {
     std::string sym;
     if (matchAndAdvance({MainType::SYM})) sym = previous().tokenstr;
     std::unique_ptr<ParseObject> expr = expression();
     std::unique_ptr<ParseObject> l = line();
+    if (dynamic_cast<DirEntry*>(l.get())) parseError("entry directive cannot be repeated by times");
 
     return std::unique_ptr<ParseObject>(new DirTimes(sym, std::move(expr), std::move(l)));
 }

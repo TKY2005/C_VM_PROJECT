@@ -1,6 +1,7 @@
 #include<Parser/Parser.hpp>
 #include<Visitors/Visitors.hpp>
 #include<algorithm>
+#include<cctype>
 #include<map>
 #include<stdexcept>
 
@@ -20,9 +21,9 @@ bool requiresSemanticCheck(const Expression& expression) {
     return false;
 }
 const std::map<std::string, int> precedence {
-    {"=",1},{"+=",1},{"-=",1},{"*=",1},{"/=",1},{"%=",1},{"<<=",1},{">>=",1},{"&=",1},{"^=",1},{"|=",1},
+    {"=",1},{"+=",1},{"-=",1},{"*=",1},{"**=",1},{"/=",1},{"%=",1},{"<<=",1},{">>=",1},{"&=",1},{"^=",1},{"|=",1},
     {"||",2},{"&&",3},{"|",4},{"^",5},{"&",6},{"==",7},{"!=",7},{"<",8},{"<=",8},{">",8},{">=",8},
-    {"<<",9},{">>",9},{"@",10},{"+",11},{"-",11},{"*",12},{"/",12},{"%",12}
+    {"<<",9},{">>",9},{"@",10},{"+",11},{"-",11},{"*",12},{"/",12},{"%",12},{"**",13}
 };
 }
 Parser::Parser(std::vector<Token> input, ErrorBucket& bucket, bool allowIncomplete)
@@ -56,11 +57,12 @@ void Parser::synchronize(size_t start) {
         if (tokens[i].tokenstr == "}") --braces;
     }
     while (peek().type != TokenType::End) {
+        if (peek().type == TokenType::SourceBoundary) { advance(); return; }
         auto text = peek().tokenstr;
         if (braces <= 0 && text == "}") return;
         if (braces <= 0 && text == ";") { advance(); return; }
         if (current > start && braces <= 0 &&
-            (startsType() || text == "struct" || text == "funcptr" || text == "return" || text == "if" ||
+            (startsType() || text == "static" || text == "extern" || text == "private" || text == "__entry" || text == "struct" || text == "funcptr" || text == "return" || text == "if" ||
              text == "for" || text == "while" || text == "switch" || text == "case" || text == "default")) return;
         if (text == "{") ++braces;
         if (text == "}") --braces;
@@ -109,6 +111,7 @@ Type Parser::type(bool signature) {
     if (constant) value = value.qualified();
     while (true) {
         if (match("*")) value = Type::pointer(value);
+        else if (match("**")) value = Type::pointer(Type::pointer(value));
         else if (match("const")) value = value.qualified();
         else if (match("[")) {
             std::optional<uint32_t> bound;
@@ -138,6 +141,7 @@ std::unique_ptr<ParseResult> Parser::parse() {
     result = std::make_unique<ParseResult>(); result->tokenScopes.resize(tokens.size());
     typeNames.resize(1); collectTypeNames();
     while (peek().type != TokenType::End) {
+        if (peek().type == TokenType::SourceBoundary) { advance(); continue; }
         size_t start = current;
         try { append(result->declarations, declaration(true)); }
         catch (const ParseFailure&) { scopeStack.resize(1); synchronize(start); }
@@ -158,9 +162,23 @@ std::unique_ptr<Variable> Parser::variable(Type value, Token token, bool termina
     auto node = std::make_unique<Variable>(); node->token = token; node->scope = scopeStack.back();
     node->name = token.tokenstr; node->type = std::move(value);
     if (match("=")) {
-        node->initializer = initializer();
+        if (match("bitseq")) {
+            auto sequence = std::make_shared<BitSequence>(); sequence->token = tokens[current - 1];
+            sequence->scope = scopeStack.back(); consume("{");
+            if (peek().tokenstr != "}") do {
+                auto field = std::make_unique<Variable>(); field->scope = scopeStack.back(); field->field = true;
+                if (peek().type == TokenType::Name && peek(1).tokenstr == ":") {
+                    field->token = name(); field->name = field->token.tokenstr; field->type.name = "uint32";
+                    consume(":"); field->bitSize = expression();
+                } else {
+                    field->type = type(); field->token = name(); field->name = field->token.tokenstr;
+                }
+                field->endToken = tokens[current - 1]; sequence->fields.push_back(std::move(field));
+            } while (match(",") && peek().tokenstr != "}");
+            sequence->endToken = consume("}"); node->type.bitSequence = std::move(sequence);
+        } else node->initializer = initializer();
         // The declaration-only placement syntax requires a pointer cast, including grouped casts.
-        if (peek().type == TokenType::String) {
+        if (node->initializer && peek().type == TokenType::String) {
             if (node->initializer->kind != Expression::Kind::Cast || node->initializer->type.kind != Type::Kind::Pointer)
                 fail("string placement requires a pointer cast");
             auto placement = make(Expression::Kind::Placement, node->initializer->token);
@@ -181,15 +199,28 @@ std::vector<std::unique_ptr<Variable>> Parser::variables(Type value, Token ident
 }
 std::vector<NodePtr> Parser::declaration(bool global) {
     Token token = peek();
+    StorageClass storage = StorageClass::Automatic;
     FunctionMode mode = FunctionMode::Normal;
-    if (peek().tokenstr == "__interrupt" || peek().tokenstr == "__freestanding") {
-        mode = advance().tokenstr == "__interrupt" ? FunctionMode::Interrupt : FunctionMode::Freestanding;
-        if (peek().tokenstr == "__interrupt" || peek().tokenstr == "__freestanding")
-            fail("function attributes cannot be repeated or combined");
-        if (!startsType()) fail("function attribute requires a function definition");
-        if (peek().tokenstr == "struct" && peek(2).tokenstr == "{")
-            fail("function attribute requires a function definition");
+    bool privateLinkage = false, entry = false, attributed = false;
+    while (true) {
+        const auto modifier = peek().tokenstr;
+        if (modifier == "private") {
+            if (privateLinkage) fail("private cannot be repeated");
+            if (!global) fail("private is only allowed at file scope");
+            advance(); privateLinkage = true;
+        } else if (modifier == "static" || modifier == "extern") {
+            if (storage != StorageClass::Automatic) fail("storage classes cannot be repeated or combined");
+            storage = advance().tokenstr == "static" ? StorageClass::Static : StorageClass::Extern;
+        } else if (modifier == "__interrupt" || modifier == "__freestanding" || modifier == "__entry") {
+            if (attributed) fail("function attributes cannot be repeated or combined");
+            advance(); attributed = true; entry = modifier == "__entry";
+            mode = modifier == "__interrupt" ? FunctionMode::Interrupt : FunctionMode::Freestanding;
+        } else break;
     }
+    if (privateLinkage && storage == StorageClass::Extern) fail("private and extern cannot be combined");
+    if ((attributed || storage != StorageClass::Automatic || privateLinkage) &&
+        (!startsType() || (peek().tokenstr == "struct" && (peek(2).tokenstr == "{" || peek(2).tokenstr == ";"))))
+        fail(attributed ? "function attribute requires a function definition" : "storage class requires a variable declaration");
     if (peek().tokenstr == "__asm") return single(statement());
     if (match("import")) {
         if (!global) fail("imports are only allowed at file scope");
@@ -203,20 +234,40 @@ std::vector<NodePtr> Parser::declaration(bool global) {
         auto node = std::make_unique<Directive>(); node->token = token;
         node->name = advance().tokenstr;
         if (node->name == "SECTION") {
-            if (peek().type != TokenType::String) fail("expected section string");
-            node->section = decodeString(advance());
-            if (node->section.empty()) fail("section name cannot be empty");
+            if (match("DEFAULT")) node->none = true;
+            else {
+                if (peek().type != TokenType::String) fail("expected section string or DEFAULT");
+                node->section = decodeString(advance());
+                if (node->section.empty()) fail("section name cannot be empty");
+                auto validFirst = [](unsigned char ch) { return std::isalpha(ch) || ch == '_'; };
+                auto sectionName = node->section;
+                if (sectionName.front() == '.') sectionName.erase(0, 1);
+                if (sectionName.empty() || !validFirst(static_cast<unsigned char>(sectionName.front())) ||
+                    sectionName.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.") != std::string::npos)
+                    fail("section name must be an assembly identifier");
+                while (match(",")) {
+                    auto attribute = advance().tokenstr;
+                    if (attribute != "readonly" && attribute != "write" && attribute != "exec" && attribute != "noexec" && attribute != "bss")
+                        fail("unknown section attribute: " + attribute);
+                    node->attributes.push_back(std::move(attribute));
+                }
+            }
         } else if (node->name == "ADDRESS" || node->name == "ALIGN") {
             if (node->name == "ALIGN" && match("NONE")) node->none = true;
             else node->expression = expression();
         } else fail("unknown layout directive");
         consume("]"); return single(std::move(node));
     }
-    if (peek().tokenstr == "struct" && peek(2).tokenstr == "{") {
+    if (peek().tokenstr == "struct" && (peek(2).tokenstr == "{" || peek(2).tokenstr == ";")) {
+        if (mode != FunctionMode::Normal) fail("function attribute requires a function declaration or definition");
         advance();
         auto node = std::make_unique<StructDefinition>(); node->token = token; node->scope = scopeStack.back();
-        node->token = name(); node->name = node->token.tokenstr; consume("{");
-        while (peek().type != TokenType::End && peek().tokenstr != "}") {
+        node->token = name(); node->name = node->token.tokenstr;
+        if (peek().tokenstr == ";") {
+            node->forward = true; node->endToken = advance(); return single(std::move(node));
+        }
+        consume("{");
+        while (peek().type != TokenType::End && peek().type != TokenType::SourceBoundary && peek().tokenstr != "}") {
             size_t start = current;
             try {
                 auto fieldType = type(); auto fieldName = name();
@@ -244,9 +295,13 @@ std::vector<NodePtr> Parser::declaration(bool global) {
     if (startsType()) {
         auto value = type(); auto identifier = name();
         if (match("(")) {
+            if (storage == StorageClass::Static) fail("storage classes currently apply only to variables; use private for functions");
+            if (storage == StorageClass::Extern && !global) fail("extern functions are only allowed at file scope");
             auto node = std::make_unique<Function>(); node->token = identifier; node->scope = scopeStack.back();
             node->mode = mode;
+            node->storage = storage; node->privateLinkage = privateLinkage; node->entry = entry;
             node->name = identifier.tokenstr; node->returnType = std::move(value); enterScope();
+            if (peek().tokenstr == "void" && peek(1).tokenstr == ")") advance();
             if (peek().tokenstr != ")") do {
                 if (match("...")) {
                     Type slot; slot.name = "uint32";
@@ -257,17 +312,32 @@ std::vector<NodePtr> Parser::declaration(bool global) {
                     if (peek().tokenstr != ")") fail("variadic parameter must be last and cannot have an initializer");
                     break;
                 }
-                auto parameterType = type(true); auto identifierToken = name();
+                auto parameterType = type(true); auto identifierToken = peek();
+                if (peek().type == TokenType::Name) identifierToken = name();
+                else if (peek().tokenstr == "," || peek().tokenstr == ")") identifierToken.tokenstr.clear();
+                else fail("expected a name, ',' or ')'");
                 auto parameter = variable(std::move(parameterType), identifierToken, false);
                 if (parameter->initializer) fail("parameter initializers are not supported");
                 parameter->parameter = true; node->parameters.push_back(std::move(parameter));
             } while (match(","));
-            consume(")"); node->body = block(false); node->endToken = node->body->endToken;
+            consume(")");
+            if (peek().tokenstr == ";") node->endToken = advance();
+            else {
+                for (const auto& parameter : node->parameters)
+                    if (parameter->name.empty()) fail("function definition requires parameter names");
+                node->body = block(false); node->endToken = node->body->endToken;
+            }
             leaveScope(); return single(std::move(node));
         }
         if (mode != FunctionMode::Normal) fail("function attribute requires a function definition");
         std::vector<NodePtr> nodes;
-        for (auto& variableNode : variables(std::move(value), identifier)) nodes.push_back(std::move(variableNode));
+        for (auto& variableNode : variables(std::move(value), identifier)) {
+            variableNode->storage = storage;
+            variableNode->privateLinkage = privateLinkage;
+            if (storage == StorageClass::Extern && variableNode->initializer)
+                errors.add(variableNode->token, "parser", "extern variable cannot have an initializer");
+            nodes.push_back(std::move(variableNode));
+        }
         return nodes;
     }
     if (global) fail("expected a declaration, import or layout directive");
@@ -276,7 +346,7 @@ std::vector<NodePtr> Parser::declaration(bool global) {
 std::unique_ptr<Block> Parser::block(bool newScope) {
     Token token = consume("{"); if (newScope) enterScope(); collectTypeNames();
     auto node = std::make_unique<Block>(); node->token = token; node->scope = scopeStack.back();
-    while (peek().type != TokenType::End && peek().tokenstr != "}") {
+    while (peek().type != TokenType::End && peek().type != TokenType::SourceBoundary && peek().tokenstr != "}") {
         size_t start = current, depth = scopeStack.size();
         try { append(node->statements, declaration()); }
         catch (const ParseFailure&) { scopeStack.resize(depth); synchronize(start); }
@@ -319,9 +389,20 @@ NodePtr Parser::statement() {
     }
     if (match("for")) {
         node->kind = Statement::Kind::For; enterScope(); node->scope = scopeStack.back(); consume("(");
-        if (startsType()) {
+        if (startsType() || peek().tokenstr == "static" || peek().tokenstr == "extern") {
+            StorageClass storage = StorageClass::Automatic;
+            if (peek().tokenstr == "static" || peek().tokenstr == "extern") {
+                storage = advance().tokenstr == "static" ? StorageClass::Static : StorageClass::Extern;
+                if (peek().tokenstr == "static" || peek().tokenstr == "extern")
+                    fail("storage classes cannot be repeated or combined");
+            }
             auto value = type(); auto identifier = name();
             auto initializers = variables(std::move(value), identifier, false);
+            for (auto& variableNode : initializers) {
+                variableNode->storage = storage;
+                if (storage == StorageClass::Extern && variableNode->initializer)
+                    errors.add(variableNode->token, "parser", "extern variable cannot have an initializer");
+            }
             if (initializers.size() == 1) node->initializer = std::move(initializers.front());
             else {
                 // A declaration sequence shares the existing for scope; it introduces
@@ -409,12 +490,22 @@ ExprPtr Parser::expression(int minimum) {
         Token op = advance(); int level = found->second;
         auto node = make(level == 1 ? Expression::Kind::Assignment : op.tokenstr == "@" ? Expression::Kind::BitConcat : Expression::Kind::Binary, op, op.tokenstr);
         node->operands.push_back(std::move(left));
-        node->operands.push_back(expression(level == 1 ? level : level + 1)); left = std::move(node);
+        node->operands.push_back(expression(level == 1 || op.tokenstr == "**" ? level : level + 1)); left = std::move(node);
     }
     return left;
 }
 ExprPtr Parser::unary() {
     auto text = peek().tokenstr;
+    // Longest-match exponentiation tokens still represent two dereferences in
+    // prefix position, just as they represent two pointer suffixes in a type.
+    if (text == "**") {
+        auto token = advance(); token.tokenstr = "*"; token.sourceLength = 1;
+        auto outer = make(Expression::Kind::Unary, token, "*");
+        ++token.column; ++token.sourceOffset;
+        auto inner = make(Expression::Kind::Unary, token, "*");
+        inner->operands.push_back(unary()); outer->operands.push_back(std::move(inner));
+        return outer;
+    }
     if (text == "sizeof") {
         auto node = make(Expression::Kind::Sizeof, advance());
         if (peek().tokenstr == "(") {
@@ -432,7 +523,7 @@ ExprPtr Parser::unary() {
         }
         node->operands.push_back(unary()); return node;
     }
-    if (text == "+" || text == "-" || text == "!" || text == "~" || text == "*" || text == "&" || text == "++" || text == "--") {
+    if (text == "+" || text == "-" || text == "!" || text == "~" || text == "$" || text == "*" || text == "&" || text == "++" || text == "--") {
         Token token = advance();
         auto node = make(text == "++" || text == "--" ? Expression::Kind::Update : Expression::Kind::Unary, token, text);
         node->operands.push_back(unary()); return node;

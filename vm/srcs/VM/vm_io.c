@@ -5,6 +5,7 @@
 #include<VM/vm_interrupts.h>
 #include<VM/vm_display.h>
 #include<VM/disks.h>
+#include<Memory/memory.h>
 #include<Timing/clock.h>
 
 int io_read(uint8_t port, uint32_t* result) {
@@ -53,6 +54,9 @@ int io_read(uint8_t port, uint32_t* result) {
 
         case KEYBOARD_DATA_PORT:
             return keyboard_getkey(display->kb, (uint8_t*) result);
+
+        case MEM_SIZE_PORT:
+            return mem_get_size(&vm_memory, result);
         default:
             return -1;
     }

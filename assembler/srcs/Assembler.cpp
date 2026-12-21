@@ -21,7 +21,9 @@ int Assembler::assembleSource(
     bool printListing,
     uint64_t maximumImageSize,
     std::map<std::string, uint32_t> symbols,
-    bool printSymbols
+    bool printSymbols,
+    bool flat,
+    bool absolute
 )
 {
     ErrorBucket::clear();
@@ -38,7 +40,7 @@ int Assembler::assembleSource(
         std::istreambuf_iterator<char>()
     );
     const int status = assembleText(std::move(sourceText), std::move(sourcefile), std::move(destinationfile),
-                                    printListing, maximumImageSize, std::move(symbols), printSymbols);
+                                    printListing, maximumImageSize, std::move(symbols), printSymbols, flat, nullptr, absolute);
     return status == ERR_OUTPUT_IO ? ERR_ASM_FAIL : status; // Preserve the existing assembler CLI/API codes.
 }
 
@@ -49,7 +51,10 @@ int Assembler::assembleText(
     bool printListing,
     uint64_t maximumImageSize,
     std::map<std::string, uint32_t> symbols,
-    bool printSymbols
+    bool printSymbols,
+    bool flat,
+    std::vector<uint8_t>* resultBytes,
+    bool absolute
 )
 {
     ErrorBucket::clear();
@@ -89,6 +94,8 @@ int Assembler::assembleText(
         }
 
         AsmContext context;
+        context.objectMode = !flat;
+        context.absoluteOutput = absolute;
         context.sourceFile = sourcefile;
         context.symMap = std::move(symbols);
         AssemblerPipeline pipeline;
@@ -101,6 +108,11 @@ int Assembler::assembleText(
             return ERR_ASM_FAIL;
         }
 
+        if (resultBytes) {
+            *resultBytes = std::move(output);
+            return ASM_SUCCESS;
+        }
+        if (tkyo::sameFile(sourcefile,destinationfile)) throw std::runtime_error("input and output files must differ");
         std::ofstream destination(destinationfile, std::ios::binary);
         if (!destination.is_open()) {
             std::cerr << "Unable to open output file: " << destinationfile << '\n';
@@ -133,6 +145,16 @@ int Assembler::assembleText(
                     lengths != context.nodeLengths.end() && !lengths->second.empty()) {
                     const uint64_t address = addresses->second.front();
                     const uint64_t length = lengths->second.front();
+                    if (context.objectMode) {
+                        const auto sec=context.nodeSections.find(node.get());
+                        if (sec!=context.nodeSections.end() && !sec->second.empty()) {
+                            const auto& state=context.objectSections[sec->second.front()];
+                            std::cout << " [" << state.section.name << "+" << (address>=state.origin ? address-state.origin : 0) << "]";
+                            if (address>=state.origin && address-state.origin+length<=state.section.bytes.size())
+                                for (uint64_t offset=0;offset<length;++offset) std::cout << " 0x" << std::hex << std::setw(2) << std::setfill('0') << unsigned(state.section.bytes[size_t(address-state.origin+offset)]);
+                            std::cout << std::dec << std::setfill(' ');
+                        }
+                    }
                     if (address >= context.generatedBaseAddress &&
                         address - context.generatedBaseAddress + length <= context.generatedBytes.size()) {
                         for (uint64_t offset = 0; offset < length; ++offset) {

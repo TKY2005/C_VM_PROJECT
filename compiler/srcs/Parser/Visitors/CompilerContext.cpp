@@ -1,4 +1,5 @@
 #include<Visitors/Visitors.hpp>
+#include<IR/IntegerMath.hpp>
 #include<Parser/Initializers.hpp>
 #include<algorithm>
 #include<cmath>
@@ -54,6 +55,35 @@ Type CompilerContext::resolveSymbolType(size_t id, const Token& token) {
 }
 Type CompilerContext::resolveObjectType(Type type, const Expression* initializer, size_t scope, const Token& token) {
     type = resolve(std::move(type), scope, token);
+    if (auto sequence = type.bitSequence; sequence && !sequence->resolved) {
+        if (sequence->resolving) { errors.add(token, "semantic", "cyclic bitseq layout"); return type; }
+        sequence->resolving = true;
+        auto backing = type; backing.bitSequence.reset();
+        auto definition = types.find(backing.name);
+        if (backing.kind != Type::Kind::Value || (!numeric(backing) &&
+            (definition == types.end() || definition->second.signature)))
+            errors.add(token, "semantic", "bitseq backing storage must be a primitive or complete struct");
+        else sequence->storageBytes = sizeOf(backing, token);
+        uint64_t offset = 0;
+        std::set<std::string> names;
+        if (sequence->fields.empty()) errors.add(sequence->token, "semantic", "bitseq requires at least one field");
+        for (auto& field : sequence->fields) {
+            field->type = resolve(field->type, scope, field->token);
+            if (!names.insert(field->name).second) errors.add(field->token, "semantic", "duplicate bitseq field: " + field->name);
+            if (field->bitSize) {
+                SemanticAnalysisVisitor semantic; field->bitSize->accept(semantic, *this);
+                auto count = constant(*field->bitSize);
+                if (!integer(field->bitSize->type) || !count || *count < 1 || *count > 32)
+                    errors.add(field->token, "semantic", "bitseq field width must be an integer constant in 1..32");
+                else field->bitCount = uint32_t(*count);
+            } else if (!numeric(field->type)) errors.add(field->token, "semantic", "typed bitseq fields must be primitive types");
+            else field->bitCount = sizeOf(field->type, field->token) * 8;
+            field->bitOffset = offset; offset += field->bitCount;
+        }
+        if (offset > uint64_t(sequence->storageBytes) * 8)
+            errors.add(sequence->token, "semantic", "bitseq fields exceed the backing type's size");
+        sequence->resolving = false; sequence->resolved = true;
+    }
     if (type.kind != Type::Kind::Array || type.bound || !initializer) return type;
     // Complete stored array types before storage allocation or field layout.
     // Only the outer bound is inferred; element types must have a fixed size.
@@ -84,6 +114,9 @@ uint32_t CompilerContext::sizeOf(const Type& type, const Token& token) {
 void CompilerContext::layoutType(const std::string& key, const Token& token) {
     auto& definition = types.at(key);
     if (definition.resolved) return;
+    if (auto* structure = dynamic_cast<StructDefinition*>(definition.node); structure && structure->forward) {
+        errors.add(token, "semantic", "incomplete struct has no storage layout: " + key); return;
+    }
     if (definition.signature || dynamic_cast<FunctionPointerDefinition*>(definition.node)) {
         definition.size = 4; definition.resolved = true; return;
     }
@@ -116,8 +149,83 @@ size_t CompilerContext::define(Symbol symbol, const Token& token) {
         errors.add(token, "semantic", "duplicate declaration: " + symbol.name); return 0;
     }
     size_t id = symbols.size();
-    symbol.irName = (symbol.scope == 0 || symbol.kind == Symbol::Kind::Function ? "@" : "%") + symbol.name + "." + std::to_string(id);
-    symbols.push_back(std::move(symbol)); symMap[key] = id; return id;
+    symbol.irName = (symbol.scope == 0 || symbol.kind == Symbol::Kind::Function || symbol.kind == Symbol::Kind::Data ? "@" : "%") + symbol.name + "." + std::to_string(id);
+    symbols.push_back(std::move(symbol)); symMap[key] = id; bindingTokens.emplace(key, token); return id;
+}
+size_t CompilerContext::declareVariable(Variable& node, size_t ownerFunction) {
+    const size_t scope = node.scope;
+    auto found = symMap.find({node.storage == StorageClass::Extern ? 0 : scope, node.name});
+    size_t existingId = found == symMap.end() ? 0 : found->second;
+    if (!existingId && node.storage == StorageClass::Extern) {
+        auto imported = externalVariables.find(node.name);
+        if (imported != externalVariables.end()) existingId = imported->second;
+    }
+    size_t id = 0;
+    if (existingId) {
+        id = existingId;
+        auto& symbol = symbols[id];
+        auto* previous = dynamic_cast<Variable*>(symbol.declaration);
+        if (previous && previous->privateLinkage != node.privateLinkage) {
+            errors.add(node.token, "semantic", "conflicting linkage: " + node.name); return 0;
+        }
+        const bool merge = previous && symbol.kind == Symbol::Kind::Data &&
+            !(node.scope && node.storage == StorageClass::Automatic) &&
+            (node.storage == StorageClass::Extern || symbol.storage == StorageClass::Extern ||
+             (node.storage == StorageClass::Static && symbol.storage == StorageClass::Static));
+        if (!merge) {
+            errors.add(node.token, "semantic", "duplicate declaration: " + node.name); return 0;
+        }
+        auto before = resolveObjectType(previous->type, previous->initializer.get(), previous->scope, previous->token);
+        auto after = resolveObjectType(node.type, node.initializer.get(), node.scope, node.token);
+        auto compatibleDeclaration = [](const Type& a, const Type& b, const auto& self) -> bool {
+            if (a.kind != b.kind || a.isConst != b.isConst) return false;
+            if (a.kind == Type::Kind::Value) return a.name == b.name;
+            if (a.kind == Type::Kind::Array && a.bound && b.bound && a.bound != b.bound) return false;
+            return self(*a.element, *b.element, self);
+        };
+        if (!compatibleDeclaration(before, after, compatibleDeclaration)) {
+            errors.add(node.token, "semantic", "conflicting declaration: " + node.name); return 0;
+        }
+        if ((symbol.storage == StorageClass::Static) != (node.storage == StorageClass::Static) &&
+            (symbol.storage == StorageClass::Static || node.storage == StorageClass::Static)) {
+            errors.add(node.token, "semantic", "conflicting storage class: " + node.name); return 0;
+        }
+        if (node.initializer && previous->initializer) {
+            errors.add(node.token, "semantic", "duplicate initialization: " + node.name); return 0;
+        }
+        if (node.storage != StorageClass::Extern &&
+            (symbol.storage == StorageClass::Extern || node.initializer)) {
+            symbol.declaration = &node; symbol.storage = node.storage; symbol.type = after;
+        } else if (symbol.type.kind == Type::Kind::Array && !symbol.type.bound && after.bound) {
+            symbol.type = after; previous->type = after;
+        }
+    } else {
+        Symbol symbol; symbol.name = node.name; symbol.scope = scope; symbol.type = node.type;
+        symbol.declaration = &node; symbol.ownerFunction = ownerFunction; symbol.storage = node.storage;
+        symbol.privateLinkage = node.privateLinkage || node.storage == StorageClass::Static ||
+            (node.scope != 0 && node.storage != StorageClass::Extern);
+        symbol.kind = node.parameter ? Symbol::Kind::Parameter :
+            node.scope && node.storage == StorageClass::Automatic ? Symbol::Kind::Local : Symbol::Kind::Data;
+        id = define(std::move(symbol), node.token);
+    }
+    if (id && node.storage == StorageClass::Extern) {
+        externalVariables[node.name] = id;
+        auto key = std::make_pair(node.scope, node.name);
+        auto existing = symMap.find(key);
+        if (existing != symMap.end() && existing->second != id) {
+            errors.add(node.token, "semantic", "conflicting declaration: " + node.name); return 0;
+        }
+        symMap[key] = id;
+        bindingTokens.emplace(key, node.token);
+        if (node.scope) node.type = resolveSymbolType(id, node.token);
+    }
+    return id;
+}
+void CompilerContext::validateDefinitions() {
+    for (const auto& symbol : symbols)
+        if (auto* function = dynamic_cast<Function*>(symbol.declaration); function && !function->body && symbol.referenced &&
+            (!objectOutput || symbol.scope || symbol.privateLinkage))
+            errors.add(function->token, "semantic", "function declared but not defined: " + function->name);
 }
 std::optional<Signature> CompilerContext::signature(const Type& type) const {
     if (type.kind != Type::Kind::Value) return {};
@@ -132,6 +240,7 @@ bool CompilerContext::scalar(const Type& type) const {
 }
 bool CompilerContext::containsConst(const Type& type) const {
     if (type.isConst) return true;
+    if (type.bitSequence) for (const auto& field : type.bitSequence->fields) if (field->type.isConst) return true;
     if (type.kind == Type::Kind::Array) return containsConst(*type.element);
     if (type.kind == Type::Kind::Value) {
         auto found = types.find(type.name);
@@ -143,6 +252,7 @@ bool CompilerContext::containsConst(const Type& type) const {
 bool CompilerContext::compatible(const Type& targetType, const Type& valueType) const {
     // Object values lose their outer qualifier; pointee qualifiers stay intact.
     const Type target = targetType.unqualified(), value = valueType.unqualified();
+    if ((target.bitSequence && integer(value)) || (value.bitSequence && numeric(target))) return true;
     if (target.name == "<error>" || value.name == "<error>") return true;
     auto targetSignature = signature(target), valueSignature = signature(value);
     if (targetSignature && valueSignature) {
@@ -220,11 +330,16 @@ std::optional<int64_t> CompilerContext::constant(Expression& e) {
         if (op == "-") return -*a;
         if (op == "~") return int64_t(uint32_t(~uint32_t(*a)));
         if (op == "!") return !*a;
+        if (op == "$") return integerSquareRoot(uint32_t(*a));
         return {};
     }
     if (op == "&&" && !*a) return 0;
     if (op == "||" && *a) return 1;
     auto b = constant(*e.operands[1]); if (!b) return {};
+    if (op == "**") {
+        auto value = integerPower(uint32_t(*a), uint32_t(*b));
+        return value ? std::optional<int64_t>{*value} : std::nullopt;
+    }
     long double check = 0;
     if (op == "+") check = (long double)*a + *b;
     else if (op == "-") check = (long double)*a - *b;

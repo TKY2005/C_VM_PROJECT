@@ -39,6 +39,8 @@ int expectedOperandCount(uint8_t opcode)
         case INS_SLP:
         case INS_PSHALL:
         case INS_POPALL:
+        case INS_SMODE:
+        case INS_AMODE:
             return 0;
 
         case INS_OUT:

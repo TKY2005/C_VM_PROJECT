@@ -1,0 +1,558 @@
+#define BIOS_PRINTF_LIMIT 256
+
+#define NULL 0
+
+#define FONT_WIDTH 8
+#define FONT_HEIGHT 16
+
+#define DISK_INTERRUPT_PORT                 0x30
+#define DISK_DATA_PORT                      0x31
+#define DISK_LBA_PORT                       0x32
+#define DISK_OPER_PORT                      0x33
+#define DISK_STATUS_PORT                    0x34
+#define DISK_ACTIVE_PORT                    0x35
+
+#define DC_STATUS_IDLE                      0x01
+#define DC_STATUS_BUSY                      0x02
+#define DC_STATUS_INACTIVE                  0x03
+
+#define DISK_OPER_READ                      0x01
+#define DISK_OPER_WRITE                     0x02
+#define DISK_INTERRUPT_DATA_READY           0x01
+#define DISK_INTERRUPT_WRITE_READY          0x02
+#define DISK_INTERRUPT_OPERATION_COMPLETE   0x03
+#define DISK_INTERRUPT_OPERATION_FAILED     0x04
+#define DISK_INTERRUPT_OPERATION_UNKNOWN    0x05
+#define DISK_INTERRUPT_READ_PARTIAL         0x06
+#define DISK_INTERRUPT_WRITE_PARTIAL        0x07
+
+#define BIOS_DISK_BLOCKING                  0
+#define BIOS_DISK_NONBLOCKING               1
+#define BIOS_DISK_OK                        0
+#define BIOS_DISK_FAILED                    1
+#define BIOS_DISK_BUSY                      2
+#define BIOS_DISK_INVALID                   3
+
+#define IC_CMD_PORT 0x20
+#define IC_DATA_PORT 0x21
+
+[SECTION "BIOS_HELPERS"]
+
+__freestanding int disk_read(uint8 did, uint16 sector_count, uint32 LBA, uint8* dest) {
+    __asm {
+        push bp
+        mov bp, sp
+        sub sp, __frame_bytes
+    }
+    
+    uint32 oper = sector_count[:] @ did[:] @ DISK_OPER_READ[0 : 7];
+    int result;
+    __asm {
+        mov si, dest
+        mov edx, LBA
+        mov eex, oper
+        mov ah, 0
+        mov al, 0
+        int 0x2
+        mov result, edx
+    }
+
+    __asm {
+        mov eax, edx
+        mov sp, bp
+        pop bp
+        ret
+    }
+}
+
+__freestanding uint32 io_read(uint8 port) {
+    __asm {
+        push bp
+        mov bp, sp
+        sub sp, __frame_bytes
+
+        mov al, port
+        inp eax, al
+
+        mov sp, bp
+        pop bp
+        ret
+    }
+}
+
+__freestanding void io_write(uint8 port, uint32 data) {
+    __asm {
+        push bp
+        mov bp, sp
+        sub sp, __frame_bytes
+
+        push eax
+        xor eax, eax
+        mov al, port
+        outp eax, data
+        pop eax
+
+        mov sp, bp
+        pop bp
+        ret
+    }
+}
+
+void disable_wakeup_vectors(uint8* vectors, uint8 len) {
+    __asm {
+        pshall
+    }
+    if (vectors == NULL) {
+        __asm {
+            mov al, IC_CMD_PORT
+            outp al, 9
+            popall
+        }
+        return;
+    }
+
+    uint8 vector;
+    for(int i = 0; i < len; i++) {
+        vector = vectors[i];
+        __asm {
+            mov al, IC_DATA_PORT
+            outp al, vector
+
+            mov al, IC_CMD_PORT
+            outp al, 10
+        }
+    }
+    __asm {
+        popall
+    }
+    return;
+}
+
+void enable_wakeup_vectors(uint8* vectors, uint8 len) {
+    __asm {
+        pshall
+    }
+    if (vectors == NULL) {
+        __asm {
+            mov al, IC_CMD_PORT
+            outp al, 11
+            popall
+        }
+        return;
+    }
+
+    uint8 vector;
+    for(int i = 0; i < len; i++) {
+        vector = vectors[i];
+        __asm {
+            mov al, IC_DATA_PORT
+            outp al, vector
+
+            mov al, IC_CMD_PORT
+            outp al, 12
+        }
+    }
+
+    __asm {
+        popall
+    }
+    return;
+}
+
+void setpix(uint32 x, uint32 y, uint32 color) {
+	fb[( y * (*width) ) + x] = color;
+}
+
+void drawchar(const char c, uint32 x, uint32 y, uint32 foreground, uint32 background) {
+
+	const uint8* glyph = font_ascii_map[c];
+    if (!glyph) glyph = FONT_PLACEHOLDER;
+
+	int xcord, ycord;
+	for(int r = 0; r < FONT_HEIGHT; r++) {
+		uint8 bits = glyph[r];
+		for(int c = 0; c < FONT_WIDTH; c++) {
+
+			xcord = x + c;
+			ycord = y + r;
+			int pixel_val = bits & 0x80;
+
+			if (pixel_val) setpix(xcord, ycord, foreground);
+			else setpix(xcord, ycord, background);
+            bits = bits << 1;
+		}
+	}
+}
+
+void check_wraparound() {
+	int maxwidth = (*width) / FONT_WIDTH;
+	int maxheight = (*height) / FONT_HEIGHT;
+
+	if (*cursorX / FONT_WIDTH >= maxwidth) *cursorY += FONT_HEIGHT;
+	if (*cursorY / FONT_HEIGHT >= maxheight) {
+		*cursorX = 0;
+		*cursorY = 0;
+	}
+}
+
+void linefeed() {
+    *cursorY += FONT_HEIGHT;
+    check_wraparound();
+}
+
+void crreturn() {
+    *cursorX = 0;
+}
+
+void crlf() {
+    *cursorX = 0;
+    *cursorY += FONT_HEIGHT;
+    check_wraparound();
+}
+
+uint32 bstoui(const char* s, int base) {
+	
+	uint32 result = 0;
+	for(int i = 0; i < strlen(s); i++) {
+		result = result * base + char_to_int(s[i], base);
+	}
+	return result;
+}
+
+int32 bstoi(const char* s, int base) {
+	int modifier = 1;
+	int index = 0;
+	if (s[0] == '-'){
+		modifier = -1;
+		index = 1;
+	}
+
+	int32 result = 0;
+	for(index < strlen(s); index++) {
+		result = result * base + char_to_int(s[index], base);
+	}
+	return result * modifier;
+}
+
+void bitoa(uint32 num, int base, char* result) {
+
+	if (num == 0) {
+		result[0] = '0';
+		result[1] = '\0';
+		return;
+	}
+	uint32 start = 0;
+	uint32 end = 0;
+	
+	uint32 digit;
+	while (num != 0) {
+		digit = num % base;
+		char c;
+		if (digit >= 10) {
+			c = digit + 87;
+		}
+		else c = digit + '0';
+		result[end++] = c;
+		num /= base;
+	}
+	result[end--] = '\0';
+	// reverse the string
+	char temp;
+	while (end > start) {
+		temp = result[start];
+		result[start++] = result[end];
+		result[end--] = temp;
+	}
+	return;
+}
+
+int char_to_int(char c, int base) {
+	if (c >= '0' && c <= '9') return c - '0';
+	else if (base == 16) {
+		if (c >= 'A' && c <= 'F') return c - 55;
+		else if (c >= 'a' && c <= 'f') return c - 87;
+		else return -1;
+	}
+	else return -1;
+}
+
+int strlen(const char* s) {
+	int len = 0;
+	for(int i = 0; s[i]; i++, len++) ;
+	return len;
+}
+
+void bprint_str(const char* str, uint32 x, uint32 y, uint32 foreground, uint32 background) {
+	
+	for(int i = 0; str[i]; i++){
+		drawchar(str[i], x + (i * FONT_WIDTH), y, foreground, background);
+		check_wraparound();
+	}
+}
+
+void bprint(const char* str, uint32 foreground, uint32 background) {
+    for(int i = 0; str[i]; i++) {
+        drawchar(str[i], *cursorX, *cursorY, foreground, background);
+        *cursorX += FONT_WIDTH;
+        check_wraparound();
+    }
+}
+
+void bprintln(const char* str, uint32 foreground, uint32 background) {
+	bprint_str(str, *cursorX, *cursorY, foreground, background);
+	*cursorY += FONT_HEIGHT;
+	check_wraparound();
+}
+
+// bprintf supplies its persistent BIOS colors, initially white on black.
+void bprintf_char(char c, uint32 foreground, uint32 background) {
+    if (c == '\n') crlf();
+    else if (c == '\r') crreturn();
+    else {
+        char[2] text = {c, 0};
+        bprint(text, foreground, background);
+    }
+}
+
+void bprintf_repeat(char c, uint32 count, uint32 foreground, uint32 background) {
+    for (uint32 i = 0; i < count; i++) bprintf_char(c, foreground, background);
+}
+
+uint32 bprintf_number(const char* format, uint32* index) {
+    uint32 number = 0;
+    while (format[*index] >= '0' && format[*index] <= '9') {
+        number = number * 10 + format[*index] - '0';
+        if (number > BIOS_PRINTF_LIMIT) number = BIOS_PRINTF_LIMIT;
+        (*index)++;
+    }
+    return number;
+}
+
+// Produce the unsigned fixed-point body directly from binary32 bits. Converting
+// the significand to exact decimal digits avoids uint32 overflow for large floats
+// and loss of rounding digits for small floats. Round ties to even, including at
+// precision zero; sign/padding are emitted separately by bprintf.
+uint32 bprintf_float(uint32 bits, uint32 precision, bool alternate, char* text) {
+    uint32 exponent = (bits >> 23) & 255;
+    uint32 significand = bits & 0x7fffff;
+    if (exponent == 255) {
+        if (significand) {
+            text[0] = 'n'; text[1] = 'a'; text[2] = 'n';
+        } else {
+            text[0] = 'i'; text[1] = 'n'; text[2] = 'f';
+        }
+        text[3] = 0;
+        return 3;
+    }
+
+    int shift = -149;
+    if (exponent) {
+        significand |= 0x800000;
+        shift = (int)exponent - 150;
+    }
+    // Little-endian decimal digits; the longest exact binary32 coefficient has
+    // 112 digits. Fractional leading zeroes are represented by the scale.
+    uint8[160] digits;
+    int length = 0;
+    while (significand) {
+        digits[length++] = significand % 10;
+        significand /= 10;
+    }
+    if (length == 0) digits[length++] = 0;
+    int scale = 0, steps = shift;
+    uint32 multiplier = 2;
+    if (shift < 0) {
+        scale = -shift;
+        steps = scale;
+        multiplier = 5;
+    }
+    for (int step = 0; step < steps; step++) {
+        uint32 carry = 0;
+        for (int i = 0; i < length; i++) {
+            uint32 digit = digits[i] * multiplier + carry;
+            digits[i] = digit % 10;
+            carry = digit / 10;
+        }
+        while (carry) {
+            digits[length++] = carry % 10;
+            carry /= 10;
+        }
+    }
+
+    int drop = scale - (int)precision;
+    if (drop > 0) {
+        bool round_up = 0;
+        if (drop <= length) {
+            uint32 first = digits[drop - 1];
+            bool remainder = 0;
+            for (int i = 0; i < drop - 1; i++) if (digits[i]) remainder = 1;
+            bool odd = 0;
+            if (drop < length) odd = (digits[drop] & 1) != 0;
+            round_up = first > 5 || (first == 5 && (remainder || odd));
+        }
+        for (int i = 0; i < length && i < drop; i++) digits[i] = 0;
+        if (round_up) {
+            int index = drop;
+            uint32 carry = 1;
+            while (carry) {
+                if (index == length) digits[length++] = 0;
+                uint32 digit = digits[index] + carry;
+                digits[index++] = digit % 10;
+                carry = digit / 10;
+            }
+        }
+        while (length > 1 && digits[length - 1] == 0) length--;
+    }
+
+    uint32 written = 0;
+    if (length <= scale) text[written++] = '0';
+    else for (int i = length - 1; i >= scale; i--) text[written++] = '0' + digits[i];
+    if (precision || alternate) text[written++] = '.';
+    for (uint32 i = 0; i < precision; i++) {
+        int index = scale - (int)i - 1;
+        char digit = '0';
+        if (index >= 0 && index < length) digit += digits[index];
+        text[written++] = digit;
+    }
+    text[written] = 0;
+    return written;
+}
+
+// Formats: s, c, d, ul (also u/lu), x, X, f and %. Flags: - + space # 0.
+// %CF/%CB consume a uint32 color and change subsequent foreground/background.
+// Width/precision accept decimal digits or *, capped at BIOS_PRINTF_LIMIT.
+// Unknown or incomplete conversions are printed literally.
+void bprintf(const char* format, ...args) {
+    if (!format) return;
+    // Also support helper calls before bios_entry initializes the console.
+    if (!*bprintf_color_initialized) {
+        *bprintf_foreground = COLOR_WHITE;
+        *bprintf_background = COLOR_BLACK;
+        *bprintf_color_initialized = 1;
+    }
+    uint32 index = 0, argument = 0;
+    uint32 foreground = *bprintf_foreground, background = *bprintf_background;
+    while (format[index]) {
+        if (format[index] != '%') bprintf_char(format[index++], foreground, background);
+        else {
+            uint32 start = index++;
+            bool left = 0, plus = 0, space = 0, alternate = 0, zero = 0;
+            bool flags = 1;
+            while (flags) {
+                char flag = format[index];
+                if (flag == '-') left = 1;
+                else if (flag == '+') plus = 1;
+                else if (flag == ' ') space = 1;
+                else if (flag == '#') alternate = 1;
+                else if (flag == '0') zero = 1;
+                else flags = 0;
+                if (flags) index++;
+            }
+            uint32 width = 0;
+            if (format[index] == '*') {
+                index++;
+                int requested = (int)args[argument++];
+                width = (uint32)requested;
+                if (requested < 0) { left = 1; width = 0 - width; }
+                if (width > BIOS_PRINTF_LIMIT) width = BIOS_PRINTF_LIMIT;
+            } else width = bprintf_number(format, &index);
+
+            int precision = -1;
+            if (format[index] == '.') {
+                index++;
+                if (format[index] == '*') {
+                    index++;
+                    precision = (int)args[argument++];
+                    if (precision < 0) precision = -1;
+                    else if (precision > BIOS_PRINTF_LIMIT) precision = BIOS_PRINTF_LIMIT;
+                } else precision = (int)bprintf_number(format, &index);
+            }
+            char conversion = format[index];
+            if (conversion) index++;
+            if (conversion == 'u' && format[index] == 'l') index++;
+            else if (conversion == 'l' && format[index] == 'u') {
+                conversion = 'u'; index++;
+            }
+
+            if (conversion == 'C' && (format[index] == 'F' || format[index] == 'B')) {
+                char component = format[index++];
+                uint32 color = args[argument++];
+                if (component == 'F') {
+                    foreground = color;
+                    *bprintf_foreground = color;
+                } else {
+                    background = color;
+                    *bprintf_background = color;
+                }
+            } else if (conversion == '%') bprintf_char('%', foreground, background);
+            else if (conversion == 's' || conversion == 'd' || conversion == 'u' ||
+                     conversion == 'x' || conversion == 'X' || conversion == 'f' ||
+                     conversion == 'c') {
+                uint32 value = args[argument++];
+                // 39 whole digits + decimal point + 256 fraction digits + NUL.
+                char[300] buffer;
+                const char* text = buffer;
+                uint32 length = 0, zeroes = 0;
+                char sign = 0;
+                bool hex_prefix = 0;
+                bool zero_pad = zero && !left && conversion != 's';
+                if (conversion == 's') {
+                    text = (const char*)value;
+                    if (!text) text = "(null)";
+                    while ((precision < 0 || length < (uint32)precision) && text[length]) length++;
+                } else if (conversion == 'c') {
+                    buffer[0] = (char)value;
+                    buffer[1] = 0;
+                    length = 1;
+                    zero_pad = 0;
+                } else if (conversion == 'f') {
+                    if (value & 0x80000000) sign = '-';
+                    else if (plus) sign = '+';
+                    else if (space) sign = ' ';
+                    uint32 places = 6;
+                    if (precision >= 0) places = (uint32)precision;
+                    length = bprintf_float(value, places, alternate, buffer);
+                    if ((value & 0x7f800000) == 0x7f800000) zero_pad = 0;
+                } else {
+                    uint32 magnitude = value;
+                    int base = 10;
+                    if (conversion == 'd') {
+                        if ((int)value < 0) { sign = '-'; magnitude = 0 - value; }
+                        else if (plus) sign = '+';
+                        else if (space) sign = ' ';
+                    } else if (conversion == 'x' || conversion == 'X') {
+                        base = 16;
+                        hex_prefix = alternate && value != 0;
+                    }
+                    bitoa(magnitude, base, buffer);
+                    length = (uint32)strlen(buffer);
+                    if (precision == 0 && value == 0) length = 0;
+                    if (precision >= 0) {
+                        zero_pad = 0;
+                        if ((uint32)precision > length) zeroes = (uint32)precision - length;
+                    }
+                    if (conversion == 'X') for (uint32 i = 0; i < length; i++)
+                        if (buffer[i] >= 'a' && buffer[i] <= 'f') buffer[i] -= 32;
+                }
+
+                uint32 used = length + zeroes;
+                if (sign) used++;
+                if (hex_prefix) used += 2;
+                uint32 padding = 0;
+                if (width > used) padding = width - used;
+                if (!left && !zero_pad) bprintf_repeat(' ', padding, foreground, background);
+                if (sign) bprintf_char(sign, foreground, background);
+                if (hex_prefix) {
+                    bprintf_char('0', foreground, background);
+                    bprintf_char(conversion, foreground, background);
+                }
+                if (zero_pad) bprintf_repeat('0', padding, foreground, background);
+                bprintf_repeat('0', zeroes, foreground, background);
+                for (uint32 i = 0; i < length; i++) bprintf_char(text[i], foreground, background);
+                if (left) bprintf_repeat(' ', padding, foreground, background);
+            } else {
+                for (uint32 i = start; i < index; i++) bprintf_char(format[i], foreground, background);
+            }
+        }
+    }
+}

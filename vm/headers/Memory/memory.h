@@ -22,6 +22,8 @@
 #define MEM_READ_SUCCESS 1
 #define MEM_WRITE_SUCCESS 2
 
+#define MEM_SIZE_PORT 0x10
+
 typedef struct memory {
 	RAM* ram;
 	BIOS_ROM* bios_rom;
@@ -52,6 +54,12 @@ int mem_read_byte_e(memory* m, uint32_t addr, uint8_t* result, vm_func_event e, 
 int mem_read_word_e(memory* m, uint32_t addr, uint16_t* result, vm_func_event e, void** args);
 int mem_read_dword_e(memory* m, uint32_t addr, uint32_t* result, vm_func_event e, void** args);
 int mem_read_bytes_e(memory* m, uint32_t addr, int count, uint8_t* result, vm_func_event e, void** args);
+
+int mem_write_byte_e(memory* m, uint32_t addr, uint8_t val, vm_func_event e, void** args);
+int mem_write_word_e(memory* m, uint32_t addr, uint16_t val, vm_func_event e, void** args);
+int mem_write_dword_e(memory* m, uint32_t addr, uint32_t val, vm_func_event e, void** args);
+
+int mem_get_size(memory* mem, uint32_t* result);
 
 char* mem_display(memory* mem, uint32_t start, int count, int chunk_size);
 

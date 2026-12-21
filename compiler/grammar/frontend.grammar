@@ -4,22 +4,43 @@
 
 program -> (import | directive | definition | variable | function | assemblyStatement)* EOF
 import -> "import" STRING ";"?
-directive -> "[" "SECTION" STRING "]"
+directive -> "[" "SECTION" (STRING ("," sectionAttribute)* | "DEFAULT") "]"
            | "[" "ADDRESS" expression "]"
            | "[" "ALIGN" (expression | "NONE") "]"
 
 declaration -> type NAME
-variableDeclaration -> type variableDeclarator ("," variableDeclarator)*
-variableDeclarator -> NAME ("=" initializer)?
+variableDeclaration -> storageClass? type variableDeclarator ("," variableDeclarator)*
+storageClass -> "static" | "extern" | "private"
+sectionAttribute -> "readonly" | "write" | "exec" | "noexec" | "bss"
+-- private is file-scope linkage; it may accompany static, but not extern.
+-- extern also applies to file-scope function declarations. static remains variable-only.
+-- static: program-lifetime storage; block initializers execute once on first reach.
+-- extern: import declaration only, no initializer or storage allocation.
+variableDeclarator -> NAME ("=" (initializer | bitSequence))?
+bitSequence -> "bitseq" "{" (bitSequenceField ("," bitSequenceField)* ","?)? "}"
+bitSequenceField -> type NAME | NAME ":" integerConstantExpression
+-- A bitseq is a declaration-local view, not a value initializer. Typed fields
+-- are primitives; width-only fields use uint32 and positive constant widths <=32.
+-- Pack highest first within the full backing storage, leaving unused low bits.
+-- Backing primitives or complete structs are allowed; the total must fit sizeof.
+-- Struct overlays are independent of native field names and do not alter the
+-- struct definition, storage size, ordinary copies, or calling convention.
 variable -> variableDeclaration ";"
-function -> functionAttribute? declaration "(" parameterList? ")" block
-functionAttribute -> "__interrupt" | "__freestanding"
+function -> ("private" | "extern")? functionAttribute? declaration "(" parameterList? ")" (block | ";")
+functionAttribute -> "__interrupt" | "__freestanding" | "__entry"
+-- __entry requires a file-scope definition and implies __freestanding, with no
+-- return-type/parameter restrictions or stack-initialization analysis. At most
+-- one definition is permitted across linked objects. Stack use before explicit
+-- initialization is programmer-controlled undefined behavior.
 -- __interrupt requires void() and uses generated BP/local storage and IRET;
 -- working-register preservation belongs to the programmer.
 -- __freestanding emits no prologue/epilogue and forbids C return statements.
 -- All reachable paths must supply an assembly exit or remain in a loop.
-parameterList -> fixedParameters ("," variadicParameter)? | variadicParameter
-fixedParameters -> declaration ("," declaration)*
+parameterList -> fixedParameters ("," variadicParameter)? | variadicParameter | "void"
+fixedParameters -> parameter ("," parameter)*
+parameter -> signatureType NAME?
+-- Parameter names may be omitted in prototypes, but definitions require names.
+-- Prototypes establish one shared function symbol; only a body emits code/layout.
 variadicParameter -> "..." NAME
 -- A single named tail must be last. Its body-visible type is uint32*.
 -- Calls pass fixed arguments followed by zero or more scalar/pointer values.

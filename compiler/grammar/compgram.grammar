@@ -1,13 +1,15 @@
 -- Variable declarations share one leading type and have independent initializers.
 declaration -> type NAME
-variableDeclaration -> type variableDeclarator ("," variableDeclarator)*
+variableDeclaration -> storageClass? type variableDeclarator ("," variableDeclarator)*
+storageClass -> "static" | "extern" | "private"
 variableDeclarator -> NAME ("=" initializer)?
 variable -> variableDeclaration ";"
 
-parameterList -> fixedParameters ("," variadicParameter)? | variadicParameter
-fixedParameters -> declaration ("," declaration)*
+parameterList -> fixedParameters ("," variadicParameter)? | variadicParameter | "void"
+fixedParameters -> parameter ("," parameter)*
+parameter -> signatureType NAME?
 variadicParameter -> "..." NAME
-definition -> "struct" NAME "{" variable* "}" ";"? | functionPointerDefinition
+definition -> "struct" NAME ("{" variable* "}" ";"? | ";") | functionPointerDefinition
 functionPointerDefinition -> "funcptr" NAME "->" signatureType "(" signatureParameters? ")" ";"
 signatureParameters -> fixedSignatureParameters ("," "...")? | "..."
 fixedSignatureParameters -> signatureType ("," signatureType)*
@@ -44,7 +46,7 @@ defaultClause -> "default" ":" statement*
 expressionList -> expression ("," expression)*
 expression -> assignment
 assignment -> logicalOr (assignmentOperator assignment)?
-assignmentOperator -> "=" | "+=" | "-=" | "*=" | "/=" | "%="
+assignmentOperator -> "=" | "+=" | "-=" | "*=" | "**=" | "/=" | "%="
                       | "<<=" | ">>=" | "&=" | "^=" | "|="
 logicalOr -> logicalAnd ("||" logicalAnd)*
 logicalAnd -> bitwiseOr ("&&" bitwiseOr)*
@@ -60,8 +62,9 @@ concatenation -> addition ("@" addition)*
 -- Runtime range widths are allowed. Concatenations retain logical packed widths
 -- up to 32 bits when nested. Operands evaluate once, left to right.
 addition -> multiplication (("+" | "-") multiplication)*
-multiplication -> unary (("*" | "/" | "%") unary)*
-unary -> ("+" | "-" | "!" | "~" | "*" | "&" | updateOperator) unary | sizeofExpression | cast | postfix
+multiplication -> power (("*" | "/" | "%") power)*
+power -> unary ("**" power)?
+unary -> ("+" | "-" | "!" | "~" | "$" | "*" | "&" | updateOperator) unary | sizeofExpression | cast | postfix
 sizeofExpression -> "sizeof" unary | "sizeof" "(" type ")"
 -- sizeof returns a uint32 byte count, preserves array bounds and includes string
 -- terminators. Its operand is checked but never evaluated. Void, function
@@ -108,8 +111,12 @@ STRING -> /"([^"\\\r\n]|\\["\\nrt0])*"/
 -- Parsing and semantic notes
 
 -- Operator precedence follows C. Simple and compound assignments group right to
--- left. Other binary operators at the same precedence and postfix chains group
--- left to right.
+-- left, as does exponentiation (**). Other binary operators at the same precedence and postfix chains group
+-- left to right. Unary $ returns an unsigned integer square root.
+-- ** and $ convert integer operands to uint32 and return uint32. Unary operators
+-- bind tighter than **; ** binds tighter than multiplication. **= converts the
+-- pow result back to its target type, evaluating the target once.
+-- In types and prefix expressions, ** still means two pointers/dereferences.
 -- "else" binds to the nearest unmatched "if".
 -- A for or while loop takes the single statement immediately after ")" as its body.
 -- A braced block counts as one statement. A bare ";" is an empty statement.

@@ -20,12 +20,32 @@
 #define CPU_EXEC_RESET 1
 
 #define CPU_EXCEPTION_HANDLER_IDX 0x00
+#define CPU_DOUBLE_FAULT_HANDLER_IDX 0x10
+
+#define CPU_DELIVERY_CLEAR 0
+#define CPU_DELIVERY_EXCEPTION 1
+#define CPU_DELIVERY_DF 2
+
 
 #define CPU_EXCEPTION_DIVZERO 0x00
 #define CPU_EXCEPTION_INVOP 0x01
 #define CPU_EXCEPTION_CONVERSION 0x02
+#define CPU_EXCEPTION_INTERRUPT_DELIVERY 0x03
+#define CPU_EXCEPTION_CORRUPT_IVT_ENTRY 0x04
+#define CPU_EXCEPTION_FAILED_ENTRY 0x05
+
+#define CPU_DF_INTERRUPT_DELIVERY 0x00
 
 #define CPU_UNDEFINED_OPCODE -1
+
+#define SEGMENT_UNDEFINED 0
+#define SEGMENT_CS_RELATIVE 1
+#define SEGMENT_DS_RELATIVE 2
+#define SEGMENT_SS_RELATIVE 3
+
+#define INTERRUPT_ATTR_PRESENT      (1 << 7)
+#define INTERRUPT_ATTR_TRAP_GATE    (1 << 0)
+#define INTERRUPT_ATTR_RESERVED     ((1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6))
 
 typedef enum {
     CPU_FLAG_OP_NONE = 0,
@@ -59,6 +79,12 @@ typedef struct {
     uint8_t CPU_INTERRUPTED;
     uint8_t CPU_INTERRUPT_LINE_ENABLE;
     uint8_t CPU_PREVILEGED_MODE;
+    uint8_t CPU_SEG_MODE_ACTIVE; // this is set when 'smode' is executed and cleared when 'amode' is executed.
+    uint8_t CPU_EXCEPTION_DELIVERY_STATE;
+
+    // the value of CPU_SEG_MODE_ACTIVE is copied here after a jmp instruction
+    // this is the value that is actually checked when reading or writing
+    uint8_t CPU_SEG_MODE;
 } CPU_STATE;
 
 typedef struct CPU {
@@ -85,6 +111,24 @@ void CPU_destroy(CPU* cpu);
 uint32_t CPU_step(CPU* cpu);
 // increments the PC register (used as an event)
 void CPU_step_e(void** arg);
+
+int CPU_read_byte(CPU* cpu, memory* mem, uint32_t addr, uint8_t segment, uint8_t* result);
+int CPU_read_word(CPU* cpu, memory* mem, uint32_t addr, uint8_t segment, uint16_t* result);
+int CPU_read_dword(CPU* cpu, memory* mem, uint32_t addr, uint8_t segment, uint32_t* result);
+
+int CPU_write_byte(CPU* cpu, memory* mem, uint32_t addr, uint8_t segment, uint8_t val);
+int CPU_write_word(CPU* cpu, memory* mem, uint32_t addr, uint8_t segment, uint16_t val);
+int CPU_write_dword(CPU* cpu, memory* mem, uint32_t addr, uint8_t segment, uint32_t val);
+
+int CPU_read_byte_e(CPU* cpu, memory* mem, uint32_t addr, uint8_t segment, uint8_t* result, vm_func_event e, void** args);
+int CPU_read_word_e(CPU* cpu, memory* mem, uint32_t addr, uint8_t segment, uint16_t* result, vm_func_event e, void** args);
+int CPU_read_dword_e(CPU* cpu, memory* mem, uint32_t addr, uint8_t segment, uint32_t* result, vm_func_event e, void** args);
+
+int CPU_write_byte_e(CPU* cpu, memory* mem, uint32_t addr, uint8_t segment, uint8_t val, vm_func_event e, void** args);
+int CPU_write_word_e(CPU* cpu, memory* mem, uint32_t addr, uint8_t segment, uint16_t val, vm_func_event e, void** args);
+int CPU_write_dword_e(CPU* cpu, memory* mem, uint32_t addr, uint8_t segment, uint32_t val, vm_func_event e, void** args);
+
+uint32_t CPU_calc_segmented_addr(union registerfile* regs, uint8_t segment, uint32_t offset);
 
 // Reads the opertypes byte and reads the rest of the instruction operands accordingly. puts the result in 'ins'
 int CPU_read_operand_bytes(CPU* cpu, memory* mem, ins_encoding* ins);

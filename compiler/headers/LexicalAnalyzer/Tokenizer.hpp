@@ -5,7 +5,7 @@
 #include<vector>
 
 namespace tky {
-enum class TokenType { Name, Type, Keyword, Integer, Float, String, Operator, Punctuation, End, Assembly };
+enum class TokenType { Name, Type, Keyword, Integer, Float, String, Operator, Punctuation, End, Assembly, SourceBoundary };
 
 struct Token {
     std::string tokenstr;

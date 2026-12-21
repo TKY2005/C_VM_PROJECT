@@ -281,7 +281,7 @@ void _outs(CPU* cpu, memory* mem) {
     uint8_t chr;
     uint32_t offset = 0;
     int read;
-    while ( (read = mem_read_byte(mem, straddr + offset, &chr)) != MEM_READ_FAILURE ) {
+    while ( (read = CPU_read_byte(cpu, mem, straddr + offset, SEGMENT_DS_RELATIVE, &chr)) != MEM_READ_FAILURE ) {
         if (chr == '\0') break;
         printf("%c", chr);
         clock_tick();
@@ -557,7 +557,8 @@ void _int_(CPU* cpu, memory* mem) {
 
     int read = CPU_read_operand_bytes(cpu, mem, ins);
     if (read == MEM_READ_FAILURE) {
-        CPU_fail(cpu, "Invalid read operation @ 0x%08X.", cpu->registers->PC);
+        CPU_fail(cpu, "Invalid read operation @ CS: 0x%08x, PC: 0x%08x (0x%08x)", 
+        cpu->registers->CS, cpu->registers->PC, cpu->registers->CS + cpu->registers->PC);
     }
     else {
         uint32_t intcode = CPU_decode_dest(cpu, mem, ins);
@@ -628,7 +629,7 @@ void _outsw(CPU* cpu, memory* mem) {
     uint16_t chr;
     uint32_t offset = 0;
     int read;
-    while ( (read = mem_read_word(mem, straddr + offset, &chr)) != MEM_READ_FAILURE ) {
+    while ( (read = CPU_read_word(cpu, mem, straddr + offset, SEGMENT_DS_RELATIVE, &chr)) != MEM_READ_FAILURE ) {
         if (chr == '\0') break;
         printf("%c", chr);
         clock_tick();
@@ -938,5 +939,13 @@ void _pcreq(CPU* cpu, memory* mem) {
         return;
     }
     CPU_write_dest(cpu, mem, &ins, cpu->registers->PCEXCEP);
-    mem_read_byte(mem, cpu->registers->PCEXCEP, &cpu->registers->EXPREG);
+    CPU_read_byte(cpu, mem, cpu->registers->PCEXCEP, SEGMENT_UNDEFINED, &cpu->registers->EXPREG);
+}
+
+void _smode(CPU* cpu, memory* mem) {
+    cpu->state->CPU_SEG_MODE_ACTIVE = 1;
+}
+
+void _amode(CPU* cpu, memory* mem) {
+    cpu->state->CPU_SEG_MODE_ACTIVE = 0;
 }

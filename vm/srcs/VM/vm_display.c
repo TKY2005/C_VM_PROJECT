@@ -83,6 +83,8 @@ void* window_update(void* arg) {
         return NULL;
     }
 
+    SetTraceLogLevel(LOG_ERROR); // hide raylib's logs, show errors only.
+
     InitWindow(d->width, d->height, "TKY PC emulator");
     if (!IsWindowReady()) {
         fprintf(stderr, "Unable to initialize display window.\n");

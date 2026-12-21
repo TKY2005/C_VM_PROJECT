@@ -6,6 +6,7 @@ VS Code support for the TKYC compiler in this repository:
   macros, comments, strings, character/numeric literals and inline assembly.
 - Bracket pairing, automatic closing, commenting and indentation.
 - Live compiler diagnostics, including imported files and unsaved edits.
+- `.tkyh` headers with function prototypes and opaque struct declarations.
 - Document outline, declaration/signature hover and go-to-definition for
   variables, parameters, functions, structs, fields, named types and imports.
 - Scope-aware completion for visible declarations, named types, builtin types
@@ -24,7 +25,17 @@ VS Code support for the TKYC compiler in this repository:
   Writable ranges support assignment, compound assignment, and `++`/`--`, with
   const/temporary diagnostics. The full-width shorthand `v[:]` supports the same
   operations. Bit concatenation `@` has highlighting, hover and range diagnostics.
-  Version 2.6.0 bundles the updated server (0.4.0).
+  Version 2.8.0 bundles server 0.7.0, retaining multi-input programs, guarded headers,
+  function prototypes and opaque struct declarations.
+- Inline assembly `smode` and `amode`, including case-insensitive highlighting
+  in block and single-line forms and zero-operand validation by the bundled server.
+  The existing 2.8.0 VSIX is refreshed with this grammar and rebuilt server;
+  the extension version remains 2.8.0.
+- Integer exponentiation `**` / `**=` and unary square root `$`, with operator
+  highlighting, instruction/type hovers and integer-operand diagnostics.
+- Per-variable `bitseq` layouts on primitive and struct storage, with keyword
+  highlighting, size diagnostics, field completion, type/width hovers, navigation,
+  and nested outline entries. Fields pack highest first; unused bits stay lowest.
 
 The extension starts the bundled native `tkyc-lsp` server. It does not invoke
 the compiler CLI or create bytecode while you type. Editor analysis stops before
@@ -64,6 +75,19 @@ is not published to the Marketplace.
 
 ## Configuration and troubleshooting
 
+- `tkyc.sourceFiles`: ordered inputs for one shared-scope program, matching
+  the compiler command line. Paths are relative to the first workspace folder,
+  or absolute. Changing this list restarts the server. For example:
+
+  ```json
+  { "tkyc.sourceFiles": ["os.tkyc", "ds.tkyc"] }
+  ```
+
+  The server resolves header declarations to definitions across these files,
+  including unsaved implementations and header-only editing. An empty list
+  preserves ordinary single-file/import analysis. Unrelated files are not added
+  to the program automatically. Compile with `tkyc os.tkyc ds.tkyc -o kernel.tky`;
+  importing implementations explicitly remains supported too.
 - `tkyc.serverPath`: optional absolute path to a custom `tkyc-lsp` executable.
   Changing it restarts the server.
 - `tkyc.trace.server`: `off`, `messages` or `verbose` for protocol tracing.

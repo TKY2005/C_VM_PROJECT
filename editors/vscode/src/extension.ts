@@ -10,6 +10,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   const watcher = vscode.workspace.createFileSystemWatcher('**/*');
   context.subscriptions.push(output, watcher);
   const start = async (): Promise<void> => {
+    const folder = vscode.workspace.workspaceFolders?.[0];
+    const sourceFiles = vscode.workspace.getConfiguration('tkyc', folder?.uri).get<string[]>('sourceFiles', [])
+      .map(source => {
+        if (!source.trim()) throw new Error('tkyc.sourceFiles must contain nonempty file paths.');
+        if (path.isAbsolute(source)) return source;
+        if (!folder) throw new Error('Relative tkyc.sourceFiles paths require an open workspace folder.');
+        return path.resolve(folder.uri.fsPath, source);
+      });
     const configured = vscode.workspace.getConfiguration('tkyc').get<string>('serverPath', '').trim();
     const command = configured || context.asAbsolutePath(path.join('server', process.platform === 'win32' ? 'tkyc-lsp.exe' : 'tkyc-lsp'));
     if ((configured && !path.isAbsolute(configured)) || !existsSync(command)) {
@@ -21,6 +29,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       documentSelector: [{ scheme: 'file', language: 'tkyc' }],
       outputChannel: output,
       synchronize: { fileEvents: watcher },
+      initializationOptions: { sourceFiles },
     };
     const next = new LanguageClient('tkyc', 'TKYC Language Server', serverOptions, clientOptions);
     try {
@@ -48,7 +57,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     return restarting;
   }));
   context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(event => {
-    if (event.affectsConfiguration('tkyc.serverPath')) void vscode.commands.executeCommand('tkyc.restartServer');
+    if (event.affectsConfiguration('tkyc.serverPath') || event.affectsConfiguration('tkyc.sourceFiles'))
+      void vscode.commands.executeCommand('tkyc.restartServer');
   }));
   try { await start(); } catch (error) { report(error); }
 }

@@ -9,8 +9,16 @@
 namespace tky {
 Compilation Compiler::compileSource(const std::string& source, const std::string& file, SourceLoader loader,
                                     CompilationMode mode, OptimizationLevel optimization) const {
+    return compileSources({{source, file}}, std::move(loader), mode, optimization);
+}
+Compilation Compiler::compileSources(const std::vector<SourceInput>& inputs, SourceLoader loader,
+                                     CompilationMode mode, OptimizationLevel optimization) const {
     Compilation output;
     output.context.optimization = optimization;
+    output.context.objectOutput = mode == CompilationMode::Object;
+    if (mode == CompilationMode::Object && inputs.size() != 1) {
+        output.context.errors.add({}, "input", "object compilation requires exactly one source"); return output;
+    }
     if (!loader) loader = [](const std::string& path) -> std::optional<std::string> {
         std::ifstream input(std::filesystem::u8path(path), std::ios::binary);
         if (!input) return {};
@@ -20,13 +28,16 @@ Compilation Compiler::compileSource(const std::string& source, const std::string
         if (!path.empty() && path.front() == '<') return path;
         return std::filesystem::absolute(std::filesystem::u8path(path)).lexically_normal().generic_u8string();
     };
-    std::set<std::string> active, loaded;
+    std::set<std::string> loaded;
+    bool firstInput = true;
     std::function<std::vector<Token>(const std::string&, const std::string&, bool)> expand;
     expand = [&](const std::string& text, const std::string& path, bool root) {
-        active.insert(path); loaded.insert(path);
+        // Guard before descending so repeated imports, including back-edges to
+        // the root or another file still being expanded, are no-ops.
+        loaded.insert(path);
         auto& errors = output.context.errors; errors.addSource(path, text);
         auto preprocessed = Preprocessor{}.process(text, errors, path);
-        if (root) output.preprocessed = preprocessed.source;
+        if (root && firstInput) output.preprocessed = preprocessed.source;
         size_t errorStart = errors.errors.size();
         auto tokens = Tokenizer{}.tokenize(preprocessed.source, errors, path);
         std::vector<size_t> rows {0};
@@ -54,18 +65,30 @@ Compilation Compiler::compileSource(const std::string& source, const std::string
             auto relative = decodeString(importToken);
             if (relative.find('\0') != std::string::npos || relative.empty()) { errors.add(importToken, "import", "invalid import path"); continue; }
             auto target = normalized((std::filesystem::u8path(path).parent_path() / std::filesystem::u8path(relative)).generic_u8string());
-            if (active.count(target)) { errors.add(importToken, "import", "cyclic import: " + target); continue; }
             if (loaded.count(target)) continue;
             auto imported = loader(target);
             if (!imported) { errors.add(importToken, "import", "cannot read import: " + target); continue; }
             auto children = expand(*imported, target, false);
             expanded.insert(expanded.end(), std::make_move_iterator(children.begin()), std::make_move_iterator(children.end()));
         }
-        active.erase(path);
         if (root) expanded.push_back(tokens.back());
         return expanded;
     };
-    output.tokens = expand(source, normalized(file), true);
+    Token end;
+    if (inputs.empty()) output.context.errors.add(end, "input", "no input sources");
+    for (const auto& input : inputs) {
+        auto path = normalized(input.file);
+        if (loaded.count(path)) continue;
+        if (!firstInput) {
+            auto boundary = end; boundary.type = TokenType::SourceBoundary;
+            output.tokens.push_back(std::move(boundary));
+        }
+        auto tokens = expand(input.source, path, true);
+        end = tokens.back(); tokens.pop_back();
+        output.tokens.insert(output.tokens.end(), std::make_move_iterator(tokens.begin()), std::make_move_iterator(tokens.end()));
+        firstInput = false;
+    }
+    output.tokens.push_back(std::move(end));
     Parser parser(output.tokens, output.context.errors, mode == CompilationMode::Query); output.tree = parser.parse();
     output.context.scopeParents = output.tree->scopeParents;
     if (mode == CompilationMode::Query) {
@@ -75,7 +98,7 @@ Compilation Compiler::compileSource(const std::string& source, const std::string
         output.context.errors.errors.clear();
         SemanticAnalysisVisitor{}.analyze(*output.tree, output.context);
         output.context.errors.errors.insert(output.context.errors.errors.begin(), syntaxErrors.begin(), syntaxErrors.end());
-    } else CompilerPipeline{}.run(*output.tree, output.context, mode == CompilationMode::Full);
+    } else CompilerPipeline{}.run(*output.tree, output.context, mode == CompilationMode::Full || mode == CompilationMode::Object);
     return output;
 }
 }

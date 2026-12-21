@@ -44,7 +44,7 @@ void setInitializer(Expression& root, const std::vector<uint32_t>& path, ExprPtr
 void walk(ParseObject& node, const std::function<void(ParseObject&)>& action) {
     action(node);
     if (auto* block = dynamic_cast<Block*>(&node)) for (auto& n : block->statements) walk(*n, action);
-    if (auto* f = dynamic_cast<Function*>(&node)) walk(*f->body, action);
+    if (auto* f = dynamic_cast<Function*>(&node); f && f->body) walk(*f->body, action);
     if (auto* s = dynamic_cast<Statement*>(&node)) {
         if (s->initializer) walk(*s->initializer, action);
         if (s->body) walk(*s->body, action);
@@ -94,6 +94,8 @@ Flow flow(ParseObject& node, CompilerContext& c) {
 }
 void SemanticAnalysisVisitor::collectNode(ParseObject& node, CompilerContext& c) {
     if (auto* f = dynamic_cast<Function*>(&node)) {
+        if (f->entry && (!f->body || f->scope))
+            c.errors.add(f->token, "semantic", "__entry requires a file-scope function definition");
         f->returnType = c.resolve(f->returnType, f->scope, f->token);
         Signature signature; signature.result = f->returnType;
         signature.variadic = f->variadic;
@@ -104,20 +106,50 @@ void SemanticAnalysisVisitor::collectNode(ParseObject& node, CompilerContext& c)
         for (auto& parameter : f->parameters) {
             parameter->type = c.resolve(parameter->type, f->scope, parameter->token);
             if (f->variadic && parameter == f->parameters.back()) continue;
+            if (isVoid(parameter->type)) c.errors.add(parameter->token, "semantic", "parameter cannot be void; use () or (void)");
             signature.parameterDeclarations.push_back(parameter->type);
             if (parameter->type.kind == Type::Kind::Array) parameter->type = Type::pointer(*parameter->type.element);
             signature.parameters.push_back(parameter->type);
         }
         Type type; type.name = "$function:" + std::to_string(f->scope) + ":" + f->name;
+        auto existing = c.symMap.find({f->scope, f->name});
+        if (existing != c.symMap.end()) {
+            auto& symbol = c.symbols[existing->second];
+            auto* previous = dynamic_cast<Function*>(symbol.declaration);
+            bool matches = previous && previous->mode == f->mode && previous->privateLinkage == f->privateLinkage && symbol.signature &&
+                symbol.signature->result.unqualified() == signature.result.unqualified() &&
+                symbol.signature->variadic == signature.variadic &&
+                symbol.signature->parameters.size() == signature.parameters.size();
+            if (matches) for (size_t i = 0; i < signature.parameters.size(); ++i)
+                if (symbol.signature->parameters[i].unqualified() != signature.parameters[i].unqualified()) matches = false;
+            if (!matches) c.errors.add(f->token, "semantic", "conflicting declaration: " + f->name);
+            else if (previous->body && f->body) c.errors.add(f->token, "semantic", "duplicate definition: " + f->name);
+            else {
+                f->symbol = existing->second;
+                if (f->body) {
+                    symbol.declaration = f; symbol.signature = signature;
+                    c.types.at(type.name).node = f; c.types.at(type.name).signature = signature;
+                    if (f->entry) {
+                        if (c.entryFunction && c.entryFunction != f->symbol) c.errors.add(f->token, "semantic", "multiple __entry function definitions");
+                        c.entryFunction = f->symbol;
+                    }
+                }
+            }
+            return;
+        }
         TypeDefinition def; def.node = f; def.signature = signature; c.types[type.name] = std::move(def);
         Symbol symbol; symbol.kind = Symbol::Kind::Function; symbol.name = f->name;
         symbol.scope = f->scope; symbol.type = type; symbol.signature = signature; symbol.declaration = f;
+        symbol.privateLinkage = f->privateLinkage || f->scope != 0;
         f->symbol = c.define(std::move(symbol), f->token);
+        if (f->entry && f->body) {
+            if (c.entryFunction) c.errors.add(f->token, "semantic", "multiple __entry function definitions");
+            c.entryFunction = f->symbol;
+        }
     } else if (auto* v = dynamic_cast<Variable*>(&node); v && !v->scope) {
         // Publish the declared type first. Field-bound inference can reference
         // global struct values before object sizes and inferred bounds are known.
-        Symbol symbol; symbol.name = v->name; symbol.type = v->type; symbol.declaration = v;
-        v->symbol = c.define(std::move(symbol), v->token);
+        v->symbol = c.declareVariable(*v);
     }
 }
 void SemanticAnalysisVisitor::collect(std::vector<NodePtr>& nodes, CompilerContext& c) {
@@ -127,8 +159,15 @@ void SemanticAnalysisVisitor::collect(std::vector<NodePtr>& nodes, CompilerConte
         if (auto* f = dynamic_cast<FunctionPointerDefinition*>(&n)) name = f->name;
         if (!name.empty()) {
             auto key = std::to_string(n.scope) + "::" + name;
-            if (c.types.count(key)) c.errors.add(n.token, "semantic", "duplicate type: " + name);
-            else { TypeDefinition definition; definition.node = &n; c.types[key] = std::move(definition); }
+            auto found = c.types.find(key);
+            if (found == c.types.end()) { TypeDefinition definition; definition.node = &n; c.types[key] = std::move(definition); }
+            else {
+                auto* previous = dynamic_cast<StructDefinition*>(found->second.node);
+                auto* structure = dynamic_cast<StructDefinition*>(&n);
+                if (!previous || !structure || (!previous->forward && !structure->forward))
+                    c.errors.add(n.token, "semantic", "duplicate type: " + name);
+                else if (!structure->forward) found->second.node = structure;
+            }
         }
     });
     // Publish all globals before resolving sizeof-dependent signatures and bounds.
@@ -153,11 +192,14 @@ void SemanticAnalysisVisitor::collect(std::vector<NodePtr>& nodes, CompilerConte
     for (auto& node : nodes) walk(*node, [&](ParseObject& n) {
         if (dynamic_cast<Function*>(&n)) collectNode(n, c);
     });
-    for (auto& [key, definition] : c.types) c.layoutType(key, definition.node->token);
+    for (auto& [key, definition] : c.types) {
+        auto* structure = dynamic_cast<StructDefinition*>(definition.node);
+        if (!structure || !structure->forward) c.layoutType(key, definition.node->token);
+    }
     for (auto& node : nodes) if (auto* v = dynamic_cast<Variable*>(node.get())) {
         if (v->symbol) v->type = c.resolveSymbolType(v->symbol, v->token);
     }
-    for (auto& node : nodes) if (auto* d = dynamic_cast<Directive*>(node.get()); d && d->name == "SECTION") {
+    for (auto& node : nodes) if (auto* d = dynamic_cast<Directive*>(node.get()); d && d->name == "SECTION" && !d->none) {
         size_t found = c.lookup(0, d->section);
         if (found && c.symbols[found].kind == Symbol::Kind::Section) continue;
         Symbol symbol; symbol.name = d->section; symbol.kind = Symbol::Kind::Section; symbol.type = word(); symbol.declaration = d;
@@ -275,16 +317,18 @@ void SemanticAnalysisVisitor::inlineArray(Expression& expression, const Type& co
 std::any SemanticAnalysisVisitor::visit(Variable& node, CompilerContext& c) {
     if (!node.symbol) {
         node.type = c.resolveObjectType(node.type, node.initializer.get(), node.scope, node.token);
-        Symbol symbol; symbol.name = node.name; symbol.scope = node.scope; symbol.type = node.type; symbol.declaration = &node; symbol.ownerFunction = function ? function->symbol : 0;
-        symbol.kind = node.parameter ? Symbol::Kind::Parameter : node.scope ? Symbol::Kind::Local : Symbol::Kind::Data;
-        node.symbol = c.define(std::move(symbol), node.token);
+        node.symbol = c.declareVariable(node, function ? function->symbol : 0);
     }
-    auto size = c.sizeOf(node.type, node.token);
+    if (!node.symbol) return false;
+    const bool incompleteImport = c.symbols[node.symbol].storage == StorageClass::Extern &&
+        node.type.kind == Type::Kind::Array && !node.type.bound;
+    auto size = incompleteImport ? 0 : c.sizeOf(node.type, node.token);
     if (node.symbol) c.symbols[node.symbol].size = size;
     if (node.initializer) checkInitializer(*node.initializer, node.type, c);
     return true;
 }
 std::any SemanticAnalysisVisitor::visit(Function& node, CompilerContext& c) {
+    if (!node.body) return true;
     auto* outer = function; unsigned outerDepth = breakDepth; function = &node; breakDepth = 0;
     if (!isVoid(node.returnType)) c.sizeOf(node.returnType, node.token);
     for (auto& parameter : node.parameters) parameter->accept(*this, c);
@@ -395,6 +439,7 @@ std::any SemanticAnalysisVisitor::visit(Expression& e, CompilerContext& c) {
         e.symbol = c.lookup(e.scope, e.text);
         if (!e.symbol) { error("undefined name: " + e.text); e.type.name = "<error>"; return e.type; }
         auto& symbol = c.symbols[e.symbol]; e.type = c.resolveSymbolType(e.symbol, e.token);
+        if (!unevaluated) symbol.referenced = true;
         if (symbol.declaration) c.references.push_back({e.token, symbol.declaration});
         if (!unevaluated && fieldDefault && (symbol.kind == Symbol::Kind::Local || symbol.kind == Symbol::Kind::Parameter))
             error("field default cannot reference automatic storage: " + e.text);
@@ -476,7 +521,7 @@ std::any SemanticAnalysisVisitor::visit(Expression& e, CompilerContext& c) {
     auto& a = *e.operands[0];
     if (e.kind == K::Cast) {
         e.type = c.resolve(e.type, e.scope, e.token).unqualified();
-        if ((!c.scalar(e.type) && !isVoid(e.type)) || !c.scalar(a.type)) error("cast requires scalar types");
+        if ((!c.scalar(e.type) && !isVoid(e.type)) || (!c.scalar(a.type) && !(a.type.bitSequence && c.numeric(e.type)))) error("cast requires scalar types");
     } else if (e.kind == K::Placement) {
         e.type = a.type;
         if (a.type.kind != Type::Kind::Pointer || !isChar(*a.type.element)) error("string placement requires a char pointer");
@@ -493,6 +538,7 @@ std::any SemanticAnalysisVisitor::visit(Expression& e, CompilerContext& c) {
             else { e.type = *a.type.element; e.addressable = true; e.writable = !e.type.isConst && !isVoid(e.type); if (isVoid(e.type)) error("cannot dereference void*"); }
         } else if (e.text == "!") { if (!c.scalar(a.type)) error("logical not requires a scalar"); e.type = word(); }
         else if (e.text == "~") { if (!c.integer(a.type)) error("bitwise not requires an integer"); e.type = common(a.type, word()); }
+        else if (e.text == "$") { if (!c.integer(a.type)) error("square root requires an integer"); e.type = word(); e.type.name = "uint32"; }
         else { if (!c.numeric(a.type)) error("unary arithmetic requires a number"); e.type = common(a.type, word()); }
     } else if (e.kind == K::BitExtract) {
         e.type = a.type.unqualified();
@@ -528,7 +574,7 @@ std::any SemanticAnalysisVisitor::visit(Expression& e, CompilerContext& c) {
     } else if (e.kind == K::BitConcat) {
         e.type.name = "uint32";
         for (auto& operand : e.operands) {
-            if (operand->kind == K::BitExtract || operand->kind == K::BitConcat) continue;
+            if (operand->kind == K::BitExtract || operand->kind == K::BitConcat || operand->kind == K::BitField) continue;
             auto constant = c.integer(operand->type) ? c.constant(*operand) : std::optional<int64_t>{};
             if (!constant) {
                 error("bit concatenation operands require an explicit bit range or an integer constant");
@@ -546,6 +592,21 @@ std::any SemanticAnalysisVisitor::visit(Expression& e, CompilerContext& c) {
         if (!c.integer(e.operands[1]->type)) error("array index must be an integer");
     } else if (e.kind == K::Member) {
         Type base = a.type.kind == Type::Kind::Pointer ? *a.type.element : a.type;
+        if (base.bitSequence) {
+            Variable* field = nullptr;
+            for (auto& candidate : base.bitSequence->fields) if (candidate->name == e.text) field = candidate.get();
+            if (!field) error("unknown bitseq field: " + e.text);
+            else {
+                e.kind = K::BitField; e.bitField = field; e.type = field->type;
+                e.bitWidth = field->bitCount;
+                if (base.isConst) e.type = e.type.qualified();
+                auto backing = base; backing.bitSequence.reset();
+                e.writable = !e.type.isConst && !c.containsConst(backing) &&
+                    (a.type.kind == Type::Kind::Pointer || (a.addressable && a.writable));
+                c.references.push_back({e.token, field});
+            }
+            return e.type;
+        }
         if (base.kind == Type::Kind::Value && c.types.count(base.name)) c.layoutType(base.name, e.token);
         auto found = c.types.find(base.name);
         if (base.kind != Type::Kind::Value || found == c.types.end() || !found->second.fields.count(e.text)) error("unknown struct member: " + e.text);
@@ -564,8 +625,11 @@ std::any SemanticAnalysisVisitor::visit(Expression& e, CompilerContext& c) {
     } else if (e.kind == K::Assignment) {
         auto& b = *e.operands[1]; e.type = a.type.unqualified();
         if (!a.writable || c.containsConst(a.type) || a.type.kind == Type::Kind::Array) error("assignment requires a writable non-array target");
-        bool stringStore = e.text == "=" && a.kind != K::BitExtract && isChar(a.type) && b.kind == K::String;
+        bool stringStore = e.text == "=" && a.kind != K::BitExtract && a.kind != K::BitField && isChar(a.type) && b.kind == K::String;
         if (e.text == "=") { if (!stringStore && !c.compatible(a.type, b.type)) error("assignment has incompatible types"); }
+        else if (e.text == "**=") {
+            if (!c.integer(a.type) || !c.integer(b.type)) error("exponentiation requires integer operands");
+        }
         else if ((e.text == "+=" || e.text == "-=") && a.type.kind == Type::Kind::Pointer && c.integer(b.type)) c.sizeOf(*a.type.element, e.token);
         else {
             bool bits = e.text == "%=" || e.text == "<<=" || e.text == ">>=" || e.text == "&=" || e.text == "|=" || e.text == "^=";
@@ -578,7 +642,11 @@ std::any SemanticAnalysisVisitor::visit(Expression& e, CompilerContext& c) {
         bool bitwise = op == "%" || op == "<<" || op == ">>" || op == "&" || op == "|" || op == "^";
         Type left = a.type.kind == Type::Kind::Array ? Type::pointer(*a.type.element) : a.type;
         Type right = b.type.kind == Type::Kind::Array ? Type::pointer(*b.type.element) : b.type;
-        if (logical) { e.type = word(); if (!c.scalar(left) || !c.scalar(right)) error("logical operands must be scalar"); }
+        if (op == "**") {
+            e.type.name = "uint32";
+            if (!c.integer(left) || !c.integer(right)) error("exponentiation requires integer operands");
+        }
+        else if (logical) { e.type = word(); if (!c.scalar(left) || !c.scalar(right)) error("logical operands must be scalar"); }
         else if (compare) {
             e.type = word();
             if (!c.scalar(left) || !c.scalar(right) || (!c.compatible(left, right) && !c.compatible(right, left))) error("incompatible comparison operands");

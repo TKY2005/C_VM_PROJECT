@@ -145,6 +145,35 @@ int mem_read_bytes_e(memory* m, uint32_t addr, int count, uint8_t* result, vm_fu
   return read;
 }
 
+int mem_write_byte_e(memory* m, uint32_t addr, uint8_t val, vm_func_event e, void** args) {
+  int written = mem_write_byte(m, addr, val);
+  if (!e) return written;
+  e(args);
+  return written;
+}
+
+int mem_write_word_e(memory* m, uint32_t addr, uint16_t val, vm_func_event e, void** args) {
+  int written = mem_write_word(m, addr, val);
+  if (!e) return written;
+  e(args);
+  e(args);
+  return written;
+}
+
+int mem_write_dword_e(memory* m, uint32_t addr, uint32_t val, vm_func_event e, void** args) {
+  int written = mem_write_dword(m, addr, val);
+  if (!e) return written;
+  e(args);
+  e(args);
+  e(args);
+  e(args);
+  return written;
+}
+
+int mem_get_size(memory* mem, uint32_t* result) {
+  *result = mem->ram->size;
+}
+
 char* mem_display(memory* m, uint32_t start, int count, int chunk_size) {
   if (!m || !m->ram) return NULL;
   if (start >= m->ram->size && !is_addr_ROM(start) && !is_addr_fb(start)) return NULL;

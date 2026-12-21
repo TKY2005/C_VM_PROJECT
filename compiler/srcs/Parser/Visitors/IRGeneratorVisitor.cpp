@@ -48,7 +48,111 @@ void IRGeneratorVisitor::branch(const std::string& test, const std::string& yes,
 std::string IRGeneratorVisitor::convert(std::string value, const Type& from, const Type& to, const Token& token) {
     Type source = decay(from), target = decay(to);
     if (source.str(false) == target.str(false)) return value;
+    Type byte; byte.name = "uint8";
+    if (source.kind == Type::Kind::Value && source.bitSequence && !isBuiltinType(source.name)) {
+        const auto bytes = source.bitSequence->storageBytes;
+        std::string bits = "0";
+        for (uint32_t i = bytes > 4 ? bytes - 4 : 0; i < bytes; ++i) {
+            auto part = emit("extract", byte, {value, std::to_string(i)}, token);
+            part = convert(part, byte, bitWord(), token);
+            bits = emit("binary.<<", bitWord(), {bits, "8"}, token);
+            bits = emit("binary.|", bitWord(), {bits, part}, token);
+        }
+        return convert(bits, bitWord(), target, token);
+    }
+    if (target.kind == Type::Kind::Value && target.bitSequence && !isBuiltinType(target.name)) {
+        value = convert(value, source, bitWord(), token);
+        const auto bytes = target.bitSequence->storageBytes;
+        auto pointer = allocate(target, bytes, token);
+        if (bytes > 4) emit("zero", target, {pointer, std::to_string(bytes)}, token, false);
+        for (uint32_t i = bytes > 4 ? bytes - 4 : 0; i < bytes; ++i) {
+            auto part = value;
+            if (bytes - i > 1) part = emit("binary.>>", bitWord(), {part, std::to_string((bytes - i - 1) * 8)}, token);
+            part = convert(part, bitWord(), byte, token);
+            auto at = emit("field_addr", Type::pointer(byte), {pointer, std::to_string(i)}, token);
+            emit("store", byte, {part, at}, token, false);
+        }
+        return emit("load", target, {pointer}, token);
+    }
     return emit("cast<" + source.str(false) + ">", target, {value}, token);
+}
+std::string IRGeneratorVisitor::allocate(const Type& type, uint32_t bytes, const Token& token) {
+    auto pointer = "%v" + std::to_string(nextValue++);
+    IRInstruction allocation{pointer, "alloca", type, {std::to_string(bytes)}, token};
+    auto& entry = function->blocks.front().instructions;
+    auto after = std::find_if(entry.begin(), entry.end(), [](const IRInstruction& ins) { return ins.opcode != "alloca"; });
+    entry.insert(after, std::move(allocation)); return pointer;
+}
+IRGeneratorVisitor::PackedTarget IRGeneratorVisitor::packedTarget(Expression& e, CompilerContext& c) {
+    auto& owner = *e.operands[0];
+    PackedTarget target; target.backing = owner.type.kind == Type::Kind::Pointer ? *owner.type.element : owner.type;
+    target.field = e.type.unqualified(); target.offset = e.bitField->bitOffset; target.count = e.bitField->bitCount;
+    target.bytes = target.backing.bitSequence->storageBytes; target.primitive = c.numeric(target.backing);
+    if (owner.type.kind == Type::Kind::Pointer) target.pointer = value(owner, c);
+    else if (owner.addressable) target.pointer = address(owner, c);
+    else {
+        auto object = value(owner, c);
+        if (target.primitive) {
+            target.pointer = allocate(target.backing, target.bytes, e.token);
+            emit("store", target.backing, {object, target.pointer}, e.token, false);
+        } else target.pointer = emit("materialize", Type::pointer(target.backing), {object}, e.token);
+    }
+    return target;
+}
+std::string IRGeneratorVisitor::readPacked(const PackedTarget& target, const Token& token) {
+    std::string bits;
+    if (target.primitive) {
+        Type storage; storage.name = target.bytes == 1 ? "uint8" : target.bytes == 2 ? "uint16" : "uint32";
+        bits = convert(emit("load", storage, {target.pointer}, token), storage, bitWord(), token);
+        auto low = target.bytes * 8 - target.offset - target.count;
+        if (low) bits = emit("binary.>>", bitWord(), {bits, std::to_string(low)}, token);
+        if (target.count < 32) bits = emit("binary.&", bitWord(), {bits, std::to_string((uint64_t(1) << target.count) - 1)}, token);
+    } else {
+        Type byte; byte.name = "uint8"; bits = "0";
+        for (uint32_t done = 0; done < target.count;) {
+            auto position = target.offset + done;
+            auto take = std::min(8u - uint32_t(position % 8), target.count - done);
+            auto at = emit("field_addr", Type::pointer(byte), {target.pointer, std::to_string(position / 8)}, token);
+            auto part = convert(emit("load", byte, {at}, token), byte, bitWord(), token);
+            auto low = 8 - uint32_t(position % 8) - take;
+            if (low) part = emit("binary.>>", bitWord(), {part, std::to_string(low)}, token);
+            part = emit("binary.&", bitWord(), {part, std::to_string((1u << take) - 1)}, token);
+            bits = emit("binary.<<", bitWord(), {bits, std::to_string(take)}, token);
+            bits = emit("binary.|", bitWord(), {bits, part}, token); done += take;
+        }
+    }
+    return bitConvert(bits, bitWord(), target.field, token);
+}
+std::string IRGeneratorVisitor::writePacked(const PackedTarget& target, std::string replacement, const Token& token) {
+    auto bits = bitConvert(replacement, target.field, bitWord(), token);
+    auto mask = uint32_t((uint64_t(1) << target.count) - 1);
+    if (target.count < 32) bits = emit("binary.&", bitWord(), {bits, std::to_string(mask)}, token);
+    if (target.primitive) {
+        BitTarget range; range.pointer = target.pointer;
+        range.type.name = target.bytes == 1 ? "uint8" : target.bytes == 2 ? "uint16" : "uint32";
+        const auto low = unsigned(target.bytes * 8 - target.offset - target.count);
+        range.low = std::to_string(low); range.mask = std::to_string(mask); range.positionedMask = std::to_string(mask << low);
+        range.fullWidth = target.count == target.bytes * 8;
+        storeBits(range, convert(bits, bitWord(), range.type, token), token);
+    } else {
+        Type byte; byte.name = "uint8";
+        for (uint32_t done = 0; done < target.count;) {
+            auto position = target.offset + done;
+            auto take = std::min(8u - uint32_t(position % 8), target.count - done);
+            auto low = 8 - uint32_t(position % 8) - take;
+            auto part = bits;
+            auto sourceLow = target.count - done - take;
+            if (sourceLow) part = emit("binary.>>", bitWord(), {part, std::to_string(sourceLow)}, token);
+            part = emit("binary.&", bitWord(), {part, std::to_string((1u << take) - 1)}, token);
+            if (low) part = emit("binary.<<", bitWord(), {part, std::to_string(low)}, token);
+            auto at = emit("field_addr", Type::pointer(byte), {target.pointer, std::to_string(position / 8)}, token);
+            auto current = convert(emit("load", byte, {at}, token), byte, bitWord(), token);
+            current = emit("binary.&", bitWord(), {current, std::to_string(255u ^ (((1u << take) - 1) << low))}, token);
+            current = emit("binary.|", bitWord(), {current, part}, token);
+            emit("store", byte, {convert(current, bitWord(), byte, token), at}, token, false); done += take;
+        }
+    }
+    return bitConvert(bits, bitWord(), target.field, token);
 }
 std::string IRGeneratorVisitor::bitConvert(std::string value, const Type& from, const Type& to, const Token& token) {
     if ((from.name == "float32") != (to.name == "float32")) return emit("bitcast", to, {value}, token);
@@ -83,6 +187,11 @@ IRGeneratorVisitor::BitValue IRGeneratorVisitor::bitExtraction(Expression& e, Co
     return {raw ? extracted : bitConvert(extracted, bitWord(), e.type, e.token), width};
 }
 IRGeneratorVisitor::BitValue IRGeneratorVisitor::concatOperand(Expression& e, CompilerContext& c, bool widthNeeded) {
+    if (e.kind == K::BitField) {
+        auto bits = bitConvert(value(e, c), e.type, bitWord(), e.token);
+        if (*e.bitWidth < 32) bits = emit("binary.&", bitWord(), {bits, std::to_string((uint64_t(1) << *e.bitWidth) - 1)}, e.token);
+        return {bits, std::to_string(*e.bitWidth)};
+    }
     if (e.kind == K::BitExtract) return bitExtraction(e, c, true);
     if (e.kind == K::BitConcat) return concatenate(e, c, widthNeeded);
     return {convert(value(e, c), e.type, bitWord(), e.token), std::to_string(*e.bitWidth)};
@@ -177,6 +286,13 @@ std::string IRGeneratorVisitor::address(Expression& e, CompilerContext& c) {
     throw std::logic_error("non-addressable expression reached IR generator");
 }
 std::string IRGeneratorVisitor::literal(Expression& e, CompilerContext& c) {
+    if (staticInitializer) {
+        const auto pointer = "@.static_literal" + std::to_string(c.ir.globals.size());
+        IRGlobal global{pointer, e.type, c.sizeOf(e.type, e.token), {}, {}, true}; global.internal = true;
+        c.ir.globals.push_back(std::move(global));
+        initialize(pointer, e.type, e.kind == K::CompoundLiteral ? *e.operands[0] : e, c);
+        return pointer;
+    }
     // Fixed caller-frame storage, even for a literal evaluated repeatedly in a loop.
     auto pointer = "%v" + std::to_string(nextValue++);
     IRInstruction allocation {pointer, "alloca", e.type, {std::to_string(c.sizeOf(e.type, e.token))}, e.token};
@@ -206,6 +322,7 @@ std::string IRGeneratorVisitor::value(Expression& e, CompilerContext& c) {
     }
     if (e.kind == K::BitExtract) return bitExtraction(e, c).first;
     if (e.kind == K::BitConcat) return concatenate(e, c, false).first;
+    if (e.kind == K::BitField) return readPacked(packedTarget(e, c), e.token);
     if (e.kind == K::Index || e.kind == K::Member) {
         if (!e.addressable && e.kind == K::Member) {
             auto aggregate = value(*e.operands[0], c);
@@ -285,9 +402,17 @@ std::string IRGeneratorVisitor::value(Expression& e, CompilerContext& c) {
         auto v = value(operand, c);
         if (e.text == "!") return emit("logical_not<" + decay(operand.type).str(false) + ">", word(), {v}, e.token);
         v = convert(v, operand.type, e.type, e.token);
-        return e.text == "+" ? v : emit(e.text == "-" ? "neg" : "bit_not", e.type, {v}, e.token);
+        return e.text == "+" ? v : emit(e.text == "$" ? "sqrt" : e.text == "-" ? "neg" : "bit_not", e.type, {v}, e.token);
     }
     if (e.kind == K::Update) {
+        if (e.operands[0]->kind == K::BitField) {
+            auto target = packedTarget(*e.operands[0], c);
+            auto old = readPacked(target, e.token);
+            auto updated = emit(e.text == "++" ? "add" : "sub", e.type,
+                {old, e.type.name == "float32" ? "1.0" : "1"}, e.token);
+            updated = writePacked(target, updated, e.token);
+            return e.postfix ? old : updated;
+        }
         if (e.operands[0]->kind == K::BitExtract) {
             auto target = bitTarget(*e.operands[0], c);
             auto current = emit("load", target.type, {target.pointer}, e.token);
@@ -307,6 +432,21 @@ std::string IRGeneratorVisitor::value(Expression& e, CompilerContext& c) {
     }
     if (e.kind == K::Assignment) {
         auto& target = *e.operands[0]; auto& source = *e.operands[1];
+        if (target.kind == K::BitField) {
+            auto packed = packedTarget(target, c);
+            std::string old;
+            if (e.text != "=") old = readPacked(packed, e.token);
+            auto replacement = value(source, c);
+            if (e.text != "=") {
+                auto op = e.text.substr(0, e.text.size() - 1);
+                auto operationType = op == "**" ? bitWord() : arithmetic(e.type, op == "<<" || op == ">>" ? word() : source.type);
+                old = convert(old, e.type, operationType, e.token);
+                replacement = convert(replacement, source.type, operationType, e.token);
+                replacement = emit(op == "**" ? "pow" : "binary." + op, operationType, {old, replacement}, e.token);
+                replacement = convert(replacement, operationType, e.type, e.token);
+            } else replacement = convert(replacement, source.type, e.type, e.token);
+            return writePacked(packed, replacement, e.token);
+        }
         if (target.kind == K::BitExtract) {
             auto range = bitTarget(target, c);
             std::string old;
@@ -314,10 +454,10 @@ std::string IRGeneratorVisitor::value(Expression& e, CompilerContext& c) {
             auto replacement = value(source, c);
             if (e.text != "=") {
                 auto op = e.text.substr(0, e.text.size() - 1);
-                Type operationType = arithmetic(e.type, op == "<<" || op == ">>" ? word() : source.type);
+                Type operationType = op == "**" ? bitWord() : arithmetic(e.type, op == "<<" || op == ">>" ? word() : source.type);
                 old = convert(old, e.type, operationType, e.token);
                 replacement = convert(replacement, source.type, operationType, e.token);
-                replacement = emit("binary." + op, operationType, {old, replacement}, e.token);
+                replacement = emit(op == "**" ? "pow" : "binary." + op, operationType, {old, replacement}, e.token);
                 replacement = convert(replacement, operationType, e.type, e.token);
             } else replacement = convert(replacement, source.type, e.type, e.token);
             return storeBits(range, replacement, e.token);
@@ -338,9 +478,9 @@ std::string IRGeneratorVisitor::value(Expression& e, CompilerContext& c) {
                 if (op == "-") v = emit("neg", word(), {v}, e.token);
                 v = emit("element_addr", target.type, {old, v, std::to_string(c.sizeOf(*target.type.element, e.token))}, e.token);
             } else {
-                Type operationType = arithmetic(target.type, op == "<<" || op == ">>" ? word() : source.type);
+                Type operationType = op == "**" ? bitWord() : arithmetic(target.type, op == "<<" || op == ">>" ? word() : source.type);
                 old = convert(old, target.type, operationType, e.token); v = convert(v, source.type, operationType, e.token);
-                v = emit("binary." + op, operationType, {old, v}, e.token); v = convert(v, operationType, target.type, e.token);
+                v = emit(op == "**" ? "pow" : "binary." + op, operationType, {old, v}, e.token); v = convert(v, operationType, target.type, e.token);
             }
         } else v = convert(v, source.type, target.type, e.token);
         emit("store", target.type, {v, pointer}, e.token, false); return v;
@@ -358,6 +498,10 @@ std::string IRGeneratorVisitor::value(Expression& e, CompilerContext& c) {
             return emit("phi", word(), {"[" + std::string(e.text == "&&" ? "0" : "1") + ", " + leftBlock + "]", "[" + boolean + ", " + rightBlock + "]"}, e.token);
         }
         auto right = value(b, c); Type at = decay(a.type), bt = decay(b.type);
+        if (e.text == "**") {
+            left = convert(left, at, e.type, e.token); right = convert(right, bt, e.type, e.token);
+            return emit("pow", e.type, {left, right}, e.token);
+        }
         if ((e.text == "+" || e.text == "-") && (at.kind == Type::Kind::Pointer || bt.kind == Type::Kind::Pointer)) {
             if (at.kind == Type::Kind::Pointer && bt.kind == Type::Kind::Pointer)
                 return emit("pointer_diff", word(), {left, right, std::to_string(c.sizeOf(*at.element, e.token))}, e.token);
@@ -454,8 +598,9 @@ void IRGeneratorVisitor::generate(ParseResult& tree, CompilerContext& c) {
             if (definition.signature->variadic) text += (definition.signature->parameters.empty() ? "" : ", ") + std::string("...");
             text += ")";
         } else {
-            text += "struct size " + std::to_string(definition.size) + " {";
             auto* structure = dynamic_cast<StructDefinition*>(definition.node);
+            if (structure->forward) { c.ir.typeDefinitions.push_back(text + "struct incomplete"); continue; }
+            text += "struct size " + std::to_string(definition.size) + " {";
             for (auto& field : structure->fields) {
                 auto info = definition.fields.at(field->name);
                 text += " " + field->name + ": " + info.first.str() + " offset " + std::to_string(info.second) + ";";
@@ -467,7 +612,7 @@ void IRGeneratorVisitor::generate(ParseResult& tree, CompilerContext& c) {
     initializeStaticData(tree, c);
     if (c.errors.hasFailed()) return;
     std::function<void(ParseObject&)> generateFunctions = [&](ParseObject& n) {
-        if (auto* f = dynamic_cast<Function*>(&n)) { f->accept(*this, c); generateFunctions(*f->body); }
+        if (auto* f = dynamic_cast<Function*>(&n); f && f->body) { f->accept(*this, c); generateFunctions(*f->body); }
         if (auto* b = dynamic_cast<Block*>(&n)) for (auto& child : b->statements) generateFunctions(*child);
         if (auto* s = dynamic_cast<Statement*>(&n)) {
             if (s->initializer) generateFunctions(*s->initializer);
@@ -480,16 +625,36 @@ void IRGeneratorVisitor::generate(ParseResult& tree, CompilerContext& c) {
 }
 std::any IRGeneratorVisitor::visit(Expression& e, CompilerContext& c) { return value(e, c); }
 std::any IRGeneratorVisitor::visit(Variable& node, CompilerContext& c) {
-    auto pointer = c.symbols.at(node.symbol).irName;
+    const auto& symbol = c.symbols.at(node.symbol);
+    if (node.storage == StorageClass::Extern || symbol.declaration != &node) return true;
+    auto pointer = symbol.irName;
+    if (node.storage == StorageClass::Static) {
+        if (!node.initializer && !hasDefaults(node.type, c)) return true;
+        Type guardType; guardType.name = "uint8";
+        const auto guard = "@.guard" + std::to_string(node.symbol);
+        IRGlobal global{guard, guardType, 1, {}, {}, true}; global.internal = true;
+        c.ir.globals.push_back(std::move(global));
+        const auto ready = emit("load", guardType, {guard}, node.token);
+        const auto init = label(), done = label();
+        branch(ready, done, init, node.token); start(init);
+        const bool outer = staticInitializer; staticInitializer = true;
+        if (node.initializer) initialize(pointer, node.type, *node.initializer, c);
+        else defaults(pointer, node.type, node.token, c);
+        staticInitializer = outer;
+        emit("store", guardType, {"1", guard}, node.token, false);
+        jump(done, node.token); start(done); return true;
+    }
     if (node.initializer) initialize(pointer, node.type, *node.initializer, c);
     else defaults(pointer, node.type, node.token, c);
     return true;
 }
 std::any IRGeneratorVisitor::visit(Function& node, CompilerContext& c) {
+    if (!node.body) return true;
     if (function) return true; // Nested definitions are emitted separately, never inline.
     c.ir.functions.push_back({c.symbols.at(node.symbol).irName, node.returnType, {}, {}});
     function = &c.ir.functions.back(); function->location = node.token; start("entry");
     function->mode = node.mode;
+    function->entry = node.entry;
     for (size_t i = 0; i < node.parameters.size(); ++i) {
         function->parameters.push_back({"%arg" + std::to_string(i), node.parameters[i]->type});
         function->parameterLocals.push_back(c.symbols.at(node.parameters[i]->symbol).irName);

@@ -18,10 +18,15 @@ inline std::string displayType(const Type& type) {
     return result;
 }
 inline std::string describe(ParseObject& node) {
-    if (auto* v = dynamic_cast<Variable*>(&node)) return displayType(v->type) + " " + v->name;
+    if (auto* v = dynamic_cast<Variable*>(&node)) return
+        std::string(v->privateLinkage ? "private " : "") +
+        std::string(v->storage == StorageClass::Static ? "static " : v->storage == StorageClass::Extern ? "extern " : "") +
+        displayType(v->type) + " " + v->name + (v->bitCount ? " : " + std::to_string(v->bitCount) + " bits" : "");
     if (auto* f = dynamic_cast<Function*>(&node)) {
-        std::string text = f->mode == FunctionMode::Interrupt ? "__interrupt " :
+        std::string text = f->entry ? "__entry " : f->mode == FunctionMode::Interrupt ? "__interrupt " :
                            f->mode == FunctionMode::Freestanding ? "__freestanding " : "";
+        if (f->privateLinkage) text = "private " + text;
+        if (f->storage == StorageClass::Extern) text = "extern " + text;
         text += displayType(f->returnType) + " " + f->name + "(";
         for (size_t i = 0; i < f->parameters.size(); ++i)
             text += (i ? ", " : "") + (f->variadic && i + 1 == f->parameters.size()
@@ -41,6 +46,7 @@ struct Occurrence { Token token, target; std::string detail; int priority = 0; }
 struct Snapshot {
     std::unique_ptr<Compilation> compilation;
     std::unique_ptr<Compilation> queryCompilation;
+    std::vector<SourceInput> inputs;
     std::map<std::string, SourceText> sources;
     std::set<std::string> dependencies;
     std::map<std::string, Json> diagnostics;
@@ -73,7 +79,7 @@ struct Snapshot {
         return tokensByFile[path];
     }
 
-    Compilation& forQueries(const std::string& root) {
+    Compilation& forQueries() {
         // Recovery only changes frontend behavior when parsing/loading failed.
         // Reuse semantic results (including semantic diagnostics) otherwise.
         if (std::all_of(compilation->context.errors.errors.begin(), compilation->context.errors.errors.end(),
@@ -83,7 +89,7 @@ struct Snapshot {
                 auto found = sources.find(pathKey(path));
                 return found == sources.end() ? std::optional<std::string>{} : found->second.text;
             };
-            queryCompilation = std::make_unique<Compilation>(Compiler{}.compileSource(sources.at(root).text, root, loader, CompilationMode::Query));
+            queryCompilation = std::make_unique<Compilation>(Compiler{}.compileSources(inputs, loader, CompilationMode::Query));
         }
         return *queryCompilation;
     }
@@ -96,11 +102,23 @@ struct Snapshot {
         occurrences[canonicalPath(use.sourceFile)].push_back({use, declaration.token, description(declaration)});
     }
     void indexType(const Type& type) {
+        if (type.bitSequence) for (const auto& field : type.bitSequence->fields) if (field->bitSize) indexExpression(*field->bitSize);
         if (type.boundExpression) indexExpression(*type.boundExpression);
         if (type.element) indexType(*type.element);
     }
     void indexExpression(Expression& expression) {
         if (!indexedExpressions.insert(&expression).second) return;
+        if ((expression.kind == Expression::Kind::Binary && expression.text == "**") ||
+            (expression.kind == Expression::Kind::Assignment && expression.text == "**=") ||
+            (expression.kind == Expression::Kind::Unary && expression.text == "$")) {
+            std::string detail = expression.text == "$"
+                ? "uint32 $value\nUnsigned integer square root (sqrt instruction); truncates toward zero.\nBinds like other unary operators."
+                : expression.text == "**="
+                ? "target **= exponent\nUnsigned integer exponentiation (pow instruction), converted back to the target type.\nThe target is evaluated once."
+                : "uint32 base ** exponent\nUnsigned integer exponentiation (pow instruction).\nRight-associative; binds tighter than multiplication, looser than unary operators.";
+            detail += "\nInteger operands are converted to uint32; floating-point operands require an explicit integer cast.";
+            occurrences[canonicalPath(expression.token.sourceFile)].push_back({expression.token, {}, std::move(detail), 1});
+        }
         if (expression.kind == Expression::Kind::BitExtract) {
             auto token = expression.token;
             if (expression.endToken.sourceFile == token.sourceFile && expression.endToken.sourceOffset >= token.sourceOffset)
@@ -127,13 +145,19 @@ struct Snapshot {
         std::string name; int kind = 13;
         if (auto* v = dynamic_cast<Variable*>(&node)) {
             indexType(v->type);
+            if (v->type.bitSequence) {
+                const auto& sequence = *v->type.bitSequence;
+                occurrences[canonicalPath(sequence.token.sourceFile)].push_back({sequence.token, {},
+                    "bitseq: per-variable packed view\nFirst field highest; unused bits at the bottom.\nNo initializer or additional storage; backing size " + std::to_string(sequence.storageBytes) + " bytes.", 1});
+                for (auto& field : sequence.fields) append(*field);
+            }
             if (v->initializer) indexExpression(*v->initializer);
             name = v->name; kind = v->field ? 8 : 13;
         } else if (auto* f = dynamic_cast<Function*>(&node)) {
             indexType(f->returnType);
             name = f->name; kind = 12;
             for (auto& parameter : f->parameters) append(*parameter);
-            append(*f->body);
+            if (f->body) append(*f->body);
         } else if (auto* s = dynamic_cast<StructDefinition*>(&node)) {
             name = s->name; kind = 23;
             for (auto& field : s->fields) append(*field);
@@ -160,7 +184,10 @@ struct Snapshot {
             }
         }
         if (name.empty()) return children;
-        add(node.token, node);
+        ParseObject* target = &node;
+        if (auto* function = dynamic_cast<Function*>(&node); function && function->symbol)
+            target = compilation->context.symbols.at(function->symbol).declaration;
+        add(node.token, *target);
         auto selection = range(node.token);
         auto full = selection;
         if (!node.endToken.sourceFile.empty()) full["end"] = range(node.endToken)["end"];

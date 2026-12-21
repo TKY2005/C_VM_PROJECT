@@ -267,12 +267,29 @@ int main(int argc, char** argv)
     bool printListing = false;
     bool printSymbols = false;
     bool disassemble = false;
+    bool flat = false;
+    bool absolute = false, segmentedRequested = false;
+    std::string namedOutput;
     std::optional<uint32_t> imageBase;
     uint64_t maximumImageSize = std::numeric_limits<uint64_t>::max();
     std::map<std::string, uint32_t> symbols;
     std::vector<std::string> positionalArguments;
     for (int i = 1; i < argc; ++i) {
         const std::string argument = argv[i];
+        if (argument == "-v" || argument == "--version") { std::cout << "TKY assembler " << tkyasm::Version << " (TKYO v2.0)\n"; return 0; }
+        if (argument == "--flat" || argument == "-f") { flat=true; continue; }
+        if (argument == "--absolute") { absolute=true; segmentedRequested=false; continue; }
+        if (argument == "--segmented") { absolute=false; segmentedRequested=true; continue; }
+        if (argument == "-o") {
+            if (i+1>=argc || !namedOutput.empty()) { std::cerr << "-o requires one output filename\n"; return ERR_ASM_FAIL; }
+            namedOutput=argv[++i]; continue;
+        }
+        if (argument == "--help" || argument == "-h") {
+            std::cout << "Usage: tkasm [--absolute|--segmented] [--flat|-f] [-l|-ls] [-D definitions] source.asm [-o output | output]\n"
+                "Default output: out.tkyo with SEGOFF32 references; --absolute selects ABS32.\n"
+                "--flat writes absolute headerless out.tky; segmented raw output requires tkld --flatten.\n"
+                "tkasm -d [--base address] input.tky output.txt\n"; return 0;
+        }
         if (argument == "--list" || argument == "--listing" || argument == "-l") {
             printListing = true;
             if (i + 1 < argc && std::string(argv[i + 1]) == "s") {
@@ -291,7 +308,7 @@ int main(int argc, char** argv)
             uint32_t base = 0;
             if (i + 1 >= argc || !parseImageBase(argv[++i], base)) {
                 std::cerr << "Invalid image base. Use a 32-bit decimal or hexadecimal address.\n"
-                          << "Usage: tkyc -d [--base address] input.tky output.txt\n";
+                          << "Usage: tkasm -d [--base address] input.tky output.txt\n";
                 return ERR_ASM_FAIL;
             }
             imageBase = base;
@@ -300,7 +317,7 @@ int main(int argc, char** argv)
             uint32_t base = 0;
             if (!parseImageBase(argument.substr(7), base)) {
                 std::cerr << "Invalid image base. Use a 32-bit decimal or hexadecimal address.\n"
-                          << "Usage: tkyc -d [--base address] input.tky output.txt\n";
+                          << "Usage: tkasm -d [--base address] input.tky output.txt\n";
                 return ERR_ASM_FAIL;
             }
             imageBase = base;
@@ -309,7 +326,7 @@ int main(int argc, char** argv)
             if (i + 1 >= argc || !parseMaximumSize(argv[++i], maximumImageSize)) {
                 std::cerr << "Invalid maximum image size. Use a non-negative integer "
                              "with optional b, k, m, or g suffix.\n"
-                          << "Usage: tkyc [--list] [--max size] source.asm [output.tky]\n";
+                          << "Usage: tkasm [--list] [--max size] source.asm [output]\n";
                 return ERR_ASM_FAIL;
             }
         }
@@ -317,7 +334,7 @@ int main(int argc, char** argv)
             if (!parseMaximumSize(argument.substr(6), maximumImageSize)) {
                 std::cerr << "Invalid maximum image size. Use a non-negative integer "
                              "with optional b, k, m, or g suffix.\n"
-                          << "Usage: tkyc [--list] [--max size] source.asm [output.tky]\n";
+                          << "Usage: tkasm [--list] [--max size] source.asm [output]\n";
                 return ERR_ASM_FAIL;
             }
         }
@@ -341,26 +358,27 @@ int main(int argc, char** argv)
         }
         else if (!argument.empty() && argument[0] == '-') {
             std::cerr << "Unknown option: " << argument << '\n'
-                      << "Usage: tkyc [--list] [--max size] "
-                         "[-D|--define \"{symbol: value}\"] source.asm [output.tky]\n"
-                      << "       tkyc -d [--base address] input.tky output.txt\n";
+                      << "Usage: tkasm [--list] [--max size] "
+                         "[-D|--define \"{symbol: value}\"] source.asm [output]\n"
+                      << "       tkasm -d [--base address] input.tky output.txt\n";
             return ERR_ASM_FAIL;
         }
         else positionalArguments.push_back(argument);
     }
 
     if (positionalArguments.empty() || positionalArguments.size() > 2) {
-        std::cerr << "Usage: tkyc [--list] [--max size] "
-                     "[-D|--define \"{symbol: value}\"] source.asm [output.tky]\n"
-                  << "       tkyc -d [--base address] input.tky output.txt\n";
+        std::cerr << "Usage: tkasm [--list] [--max size] "
+                     "[-D|--define \"{symbol: value}\"] source.asm [output]\n"
+                  << "       tkasm -d [--base address] input.tky output.txt\n";
         return ERR_ASM_FAIL;
     }
 
     if (disassemble) {
+        if (!namedOutput.empty()) positionalArguments.push_back(namedOutput);
         if (positionalArguments.size() != 2 || printListing ||
             maximumImageSize != std::numeric_limits<uint64_t>::max() ||
             !symbols.empty()) {
-            std::cerr << "Usage: tkyc -d [--base address] input.tky output.txt\n";
+            std::cerr << "Usage: tkasm -d [--base address] input.tky output.txt\n";
             return ERR_ASM_FAIL;
         }
         return disassembleBinary(
@@ -369,16 +387,18 @@ int main(int argc, char** argv)
     }
     if (imageBase.has_value()) {
         std::cerr << "--base is only valid with -d.\n"
-                  << "Usage: tkyc -d [--base address] input.tky output.txt\n";
+                  << "Usage: tkasm -d [--base address] input.tky output.txt\n";
         return ERR_ASM_FAIL;
     }
 
     const std::string& sourceFileName = positionalArguments[0];
-    std::string outputFileName = positionalArguments.size() == 2
-        ? positionalArguments[1] : "./out.tky";
+    if (!namedOutput.empty() && positionalArguments.size()!=1) { std::cerr << "specify output once and exactly one input\n"; return ERR_ASM_FAIL; }
+    std::string outputFileName = !namedOutput.empty() ? namedOutput : positionalArguments.size() == 2
+        ? positionalArguments[1] : flat ? "./out.tky" : "./out.tkyo";
+    if (flat && segmentedRequested) { std::cerr << "Segmented flat images require object assembly followed by tkld --flatten\n"; return ERR_ASM_FAIL; }
     Assembler assembler;
     return assembler.assembleSource(
         sourceFileName, outputFileName, printListing, maximumImageSize, symbols,
-        printSymbols
+        printSymbols, flat, absolute
     );
 }

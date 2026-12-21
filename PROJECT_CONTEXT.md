@@ -4,12 +4,22 @@ This document is a source-oriented guide for agents and future sessions. It summ
 
 ## Project at a glance
 
-The repository contains three programs:
+The repository contains four primary programs:
 
 - **VM (`vm/`)**: a C virtual machine with a custom 32-bit CPU, memory map, interrupt controller, keyboard/platform layer, and Raylib framebuffer display.
-- **Assembler (`assembler/`)**: a C++17 assembler and disassembler for the VM's custom assembly format.
-- **Compiler (`compiler/`)**: a C++17 TKYC compiler producing flat TKY bytecode executables, typed IR and assembly for the existing grammar and 32-bit ABI. The assembler is linked into the CLI. Backend selection eliminates dead pure values and keeps single-use scalar chains in EAX. No entry point or startup; bytecode loading remains external.
+- **Assembler (`assembler/`)**: a C++17 assembler and disassembler. TKYO v2.0 objects are the default; `--flat` explicitly preserves headerless output. The `entry symbol` directive selects an object entry without exporting it. The disassembler recognizes v1/v2 objects, structured executables and flat images, and prints the object entry name or `none`.
+- **Linker (`linker/`)**: standalone `tkld`, combining v1/v2 objects with an optional C-like linker script into structured TKY v1 or `--flatten` output. Default base is `0x10000`; entry priority is explicit script entry, object-designated symbol, lowest executable stored address. Multiple object-designated entries are errors even with a script override. `start_` has no implicit role.
+- **Compiler (`compiler/`)**: C++17 TKYC 0.5.0 compiles independent translation units to TKYO v2.0 objects and internally links structured TKY v1 executables. `-c` writes one sibling object, rejecting `-o` and multiple inputs. Both assembler and linker are embedded. `__entry` implies freestanding code generation and designates the mangled function through object metadata, without stack-readiness enforcement. `private` restricts file-scope functions/data; public mangling is stable across units. Defaults split code/data/rodata/BSS; SECTION attributes override placement until SECTION DEFAULT. No startup or loader is synthesized. CLI `-f` uses legacy Full combined-scope/flat lowering with definitions and directives in input order; normal output uses CompilationMode::Object. `--flatten` remains a separate linked-image option.
 - **Shared ISA (`shared/ISA_encoding_info.h`)**: opcode and operand encoding definitions included by both the assembler and VM.
+- **Shared format (`shared/TkyFormat.hpp`)**: explicit big-endian object serialization and object/executable metadata validation. It is not a VM loader.
+
+Toolchain contracts are documented in [assembler/README.md](./assembler/README.md),
+[assembly/object rules](./assembler/OBJECTS.md), [disassembly style](./assembler/DISASSEMBLY.md),
+[wire formats](./linker/FORMAT.md), [linker scripts](./linker/SCRIPT.md), and
+[link pipeline](./linker/PIPELINE.md). The [compiler contract](./compiler/README.md)
+documents the compiler's [object/linking integration](./compiler/docs/linking.md).
+Structured loading is [software-defined](./vm/README.md#program-image-formats-and-loading);
+do not assume the VM automatically loads the new executable format.
 
 Other important root files:
 
@@ -22,7 +32,7 @@ Other important root files:
 | `bios.asm` | BIOS assembly source |
 | `bios.tky` | BIOS image consumed by the current config |
 | `bios_dis.asm`, `bios_symbols.txt` | Disassembly and symbol-list artifacts; may represent a different BIOS build |
-| `Makefile` | VM, assembler, and compiler build targets; no explicit BIOS assembly target was found |
+| `Makefile` | VM, assembler, compiler and release/debug linker targets; release linker builds create a root shortcut |
 | `make_bios_rom.py` | Writes a 0xFFFF-byte image filled with `0x01`; does not assemble BIOS source |
 
 ## Architecture and data flow
@@ -30,8 +40,13 @@ Other important root files:
 ```mermaid
 flowchart LR
     SRC[".asm source"] --> PRE["Preprocess"] --> LEX["Tokenizer / lexer"] --> PARSE["Parser / AST"]
-    PARSE --> SEM["Semantic analysis"] --> LAYOUT["Symbol and length layout"] --> GEN["Code generation"] --> BIN["Flat .tky image"]
-    BIN --> LOAD["Loader"] --> MEM["RAM / BIOS ROM / framebuffer"]
+    PARSE --> SEM["Semantic analysis"] --> LAYOUT["Symbol and length layout"] --> GEN["Code generation"]
+    GEN --> OBJ["Default .tkyo object"] --> LINK["tkld and optional script"] --> EXE["Structured .tky"]
+    GEN --> FLAT["Explicit --flat image"]
+    LINK --> FLATLINK["Explicit --flatten image"]
+    EXE -.-> SOFT["Software-defined loader; not installed in VM"]
+    FLAT --> LOAD["Existing raw-copy loading"] --> MEM["RAM / BIOS ROM / framebuffer"]
+    FLATLINK --> LOAD
     MEM <--> CPU["CPU"]
     CPU <--> IC["Interrupt controller"]
     MEM <--> FB["Framebuffer"] --> DISP["Raylib display thread"]
@@ -114,7 +129,7 @@ Several declared opcodes have empty or incomplete C handlers at the time of insp
 
 ## Assembler pipeline
 
-`Assembler::assembleSource` reads source, strips an optional UTF-8 BOM, preprocesses and tokenizes it, parses to AST, runs `AssemblerPipeline`, checks the optional maximum image size, then writes the flat image.
+`Assembler::assembleSource` reads source, strips an optional UTF-8 BOM, preprocesses and tokenizes it, parses to AST, runs `AssemblerPipeline`, checks the optional maximum output size, then writes a TKYO object by default or flat bytes when explicitly requested. The compiler's embedded assembler produces v2 objects in memory for internal linking.
 
 ```mermaid
 flowchart TD
@@ -123,12 +138,32 @@ flowchart TD
     D --> E["SemanticAnalysisVisitor"]
     E --> F["SymbolLengthVisitor: iterative layout"]
     F --> G["CodeGenerationVisitor"]
-    G --> H["Flat output bytes"]
+    G --> R["Relocation records and object serialization"] --> H["TKYO object"]
+    G --> I["Explicit flat output bytes"]
 ```
 
-`AsmContext` carries symbols, section/program offsets, per-node addresses and lengths, and generated bytes through all visitors. Semantic analysis checks instruction arity, operand combinations and sizes, and decomposes memory expressions. The layout visitor iterates up to 32 passes for forward/symbol-dependent layout, then runs a final pass with unresolved symbols disallowed. Code generation emits the final bytes and fills `org` gaps with zeroes. The output starts at the first emitted address; it does not prepend bytes from address zero to the `org` address.
+`AsmContext` carries symbols, section/program offsets, per-node addresses and
+lengths, and generated bytes through all visitors. Semantic analysis checks
+instruction arity, operand combinations and sizes, and decomposes memory
+expressions. Layout iterates up to 32 passes for forward references, followed by
+resolved validation. Flat output starts at its first emitted address without a
+prefix from address zero. Object output serializes program sections, symbols,
+strings and explicit-addend relocations instead of choosing final guest addresses.
 
-The assembler CLI also supports listings, symbol maps, `--max`, external/inline symbol definitions, and binary disassembly. Flat binaries do not store their `org` base; disassembly infers it from absolute control-flow targets where possible or accepts `--base`.
+In object mode, `AsmContext` additionally carries section-local cursors, linkage,
+symbol ownership and explicit-addend relocation fields. `global` exports and
+`extern` imports symbols. `org` retains provisional assembly-time layout and warns
+that the linker chooses final addresses; symbol values remain section-relative.
+`RelocationExpressionVisitor` reduces supported symbolic expressions. The linker
+uses separate settings, selection, placement, expression and assertion visitors.
+
+The assembler CLI also supports listings, symbol maps, `--max`, external/inline
+symbol definitions and three-format disassembly. Flat binaries do not store their
+`org` base; disassembly infers it where possible or accepts `--base`. Disassembly
+uses addressed section/symbol headings, symbol-relative instruction rows, six-space
+nesting and instruction-before-hex columns. Data is shown once as inferred
+directives, with at most six numeric elements per row. See the dedicated manuals
+above rather than assuming the legacy flat-only output description applies to objects.
 
 ## Custom assembly language rules
 
@@ -227,18 +262,23 @@ Use `make test_frame_layout` or `make test_compiler` to validate this pass. See
 contract, overflow checks, and links to the initial assembly-lowering pass.
 
 
-### Compiler flat assembly lowering
+### Compiler assembly lowering
 
-The compiler exposes `--emit-asm` and `AssemblyLoweringPass` for source-order flat
-assembly translations. See [assembly-lowering.md](compiler/docs/assembly-lowering.md).
+The compiler exposes `--emit-asm` and `AssemblyLoweringPass`. Object-mode CLI
+translations are sectioned and relocatable; the legacy Full API retains flat
+source-order assembly. See [assembly-lowering.md](compiler/docs/assembly-lowering.md)
+and [linking.md](compiler/docs/linking.md).
 It consumes the frame metadata, spills SSA values, emits prologues/epilogues,
 scalar calls/returns and cleanup, integer arithmetic/comparisons/branches, scalar
 global initialization, and ordered directives. TKY_Fn_fn_name/TKY_Fn_Bn/source/return
-labels separate namespaces. Globals are emitted directly at their definitions as
-data. There is no generated initializer function; nonconstant global initializers
-receive a source diagnostic. No entry
-point, startup or optimization passes are added. Normal CLI compilation assembles
-the translation to bytecode using the linked production assembler.
+labels separate namespaces in the legacy API. CLI globals are emitted in their
+selected program sections. There is no generated initializer function; nonconstant
+global initializers receive a source diagnostic. No startup or runtime initializer
+is synthesized. Normal CLI compilation assembles
+each unit to an object in memory and links a structured executable, with `__entry`
+or linker metadata selecting its entry. Public names use stable TKY_FN_/TKY_G_
+mangling, and LOCAL symbols isolate private definitions. O1 optimization remains
+enabled by default.
 `make test_assembly_lowering` checks API behavior;
 `make test_lowering_vm` compiles, assembles and executes the production CPU headlessly,
 checking results and preserved SP/BP/working registers. The assembler now rejects

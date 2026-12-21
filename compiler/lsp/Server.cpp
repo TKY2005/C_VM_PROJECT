@@ -92,6 +92,7 @@ class Server {
     std::set<std::string> dependencies;
     std::set<std::string> changedPaths;
     std::vector<std::string> analysisRoots;
+    std::vector<std::string> sourceFiles;
     bool initialized = false, shutdown = false, dirty = false;
     Clock::time_point deadline;
     void changed(const std::string& path = {}) {
@@ -116,7 +117,6 @@ class Server {
             }
             auto snapshot = std::make_unique<Snapshot>();
             auto& diagnostics = snapshot->diagnostics;
-            snapshot->sources.emplace(path, SourceText(document.text));
             diagnostics.try_emplace(path, Json::array());
             try {
                 auto loader = [&](const std::string& imported) -> std::optional<std::string> {
@@ -134,8 +134,31 @@ class Server {
                     if (!loaded->second) return {};
                     snapshot->sources.insert_or_assign(key, SourceText(*loaded->second)); return loaded->second;
                 };
-                snapshot->compilation = std::make_unique<Compilation>(
-                    Compiler{}.compileSource(document.text, path, loader, CompilationMode::Analysis));
+                std::vector<std::string> missingInputs;
+                for (const auto& source : sourceFiles) {
+                    auto text = loader(source);
+                    if (text) snapshot->inputs.push_back({*text, source});
+                    else missingInputs.push_back(source);
+                }
+                if (!sourceFiles.empty()) snapshot->compilation = std::make_unique<Compilation>(
+                    Compiler{}.compileSources(snapshot->inputs, loader, CompilationMode::Analysis));
+                // Only use the configured program for its sources and imports.
+                // Unrelated open documents retain ordinary standalone analysis.
+                bool program = snapshot->sources.count(path) != 0;
+                if (!program) {
+                    snapshot->sources.clear(); snapshot->dependencies.clear();
+                    snapshot->sources.emplace(path, SourceText(document.text));
+                    snapshot->inputs = {{document.text, path}};
+                    snapshot->compilation = std::make_unique<Compilation>(
+                        Compiler{}.compileSources(snapshot->inputs, loader, CompilationMode::Analysis));
+                } else {
+                    auto& context = snapshot->compilation->context;
+                    if (!context.errors.hasFailed()) context.validateDefinitions();
+                    for (const auto& missing : missingInputs) {
+                        Token token; token.sourceFile = path;
+                        context.errors.add(token, "input", "cannot read source: " + missing);
+                    }
+                }
                 snapshot->buildIndex();
                 for (auto& [file, source] : snapshot->sources) { (void)source; diagnostics.try_emplace(file, Json::array()); }
                 auto addDiagnostics = [&](const std::vector<Error>& errors, int severity) {
@@ -228,7 +251,7 @@ class Server {
         }
         auto& snapshot = *found->second;
         if (method == "textDocument/completion" || method == "textDocument/signatureHelp") {
-            Query query(snapshot, snapshot.forQueries(found->first), snapshot.sources.at(path), path, params.at("position"));
+            Query query(snapshot, snapshot.forQueries(), snapshot.sources.at(path), path, params.at("position"));
             return method == "textDocument/completion" ? query.completion() : query.signatureHelp();
         }
         if (method == "textDocument/documentSymbol") {
@@ -266,13 +289,25 @@ public:
                 if (method == "exit") return shutdown ? 0 : 1;
                 if (method == "initialize") {
                     if (initialized || shutdown) { if (hasId) failure(id, -32600, "Already initialized"); continue; }
+                    auto options = params.value("initializationOptions", Json::object());
+                    std::string base;
+                    if (params.contains("rootUri") && params["rootUri"].is_string()) base = fromUri(params["rootUri"]);
+                    if (options.is_object() && options.contains("sourceFiles")) {
+                        if (!options["sourceFiles"].is_array()) throw std::invalid_argument("sourceFiles must be an array of file paths");
+                        for (const auto& source : options["sourceFiles"]) {
+                            if (!source.is_string() || source.get_ref<const std::string&>().empty())
+                                throw std::invalid_argument("sourceFiles must contain nonempty file paths");
+                            sourceFiles.push_back(pathKey((std::filesystem::u8path(base) /
+                                std::filesystem::u8path(source.get<std::string>())).generic_u8string()));
+                        }
+                    }
                     initialized = true;
                     send({{"jsonrpc", "2.0"}, {"id", id}, {"result", {
                         {"capabilities", {{"positionEncoding", "utf-16"}, {"textDocumentSync", {{"openClose", true}, {"change", 1}, {"save", true}}},
                             {"hoverProvider", true}, {"definitionProvider", true}, {"documentSymbolProvider", true},
                             {"completionProvider", {{"triggerCharacters", Json::array({"."})}, {"resolveProvider", false}}},
                             {"signatureHelpProvider", {{"triggerCharacters", Json::array({"(", ","})}, {"retriggerCharacters", Json::array({")"})}}}}},
-                        {"serverInfo", {{"name", "tkyc-lsp"}, {"version", "0.4.0"}}}}}}); continue;
+                        {"serverInfo", {{"name", "tkyc-lsp"}, {"version", "0.7.0"}}}}}}); continue;
                 }
                 if (!initialized || shutdown) { if (hasId) failure(id, !initialized ? -32002 : -32600, !initialized ? "Server not initialized" : "Server has shut down"); continue; }
                 if (method == "shutdown") {
@@ -317,7 +352,7 @@ public:
 
 int main(int argc, char** argv) {
     if (argc > 1) {
-        if (argc == 2 && std::string(argv[1]) == "--version") { std::cout << "tkyc-lsp 0.4.0\n"; return 0; }
+        if (argc == 2 && std::string(argv[1]) == "--version") { std::cout << "tkyc-lsp 0.7.0\n"; return 0; }
         if (argc == 2 && std::string(argv[1]) == "--help") {
             std::cout << "Usage: tkyc-lsp [--stdio|--version|--help]\nLSP over stdin/stdout; full document synchronization and UTF-16 positions.\n"; return 0;
         }

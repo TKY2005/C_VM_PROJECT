@@ -510,6 +510,7 @@ class DirORG : public ParseObject {
 class DirSection : public ParseObject {
     public:
     std::string name;
+    std::vector<std::string> attributes;
     DirSection(std::string name) {
         this->name = name;
     }
@@ -517,6 +518,25 @@ class DirSection : public ParseObject {
     std::any accept(NodeVisitor& v, AsmContext& c) override;
 };
 
+class DirEntry : public ParseObject {
+    public:
+    std::string name;
+    explicit DirEntry(std::string name) : name(std::move(name)) {}
+    std::any accept(NodeVisitor&, AsmContext&) override;
+};
+class Linkage : public ParseObject {
+    public:
+    bool imported;
+    std::vector<std::string> names;
+    Linkage(bool imported, std::vector<std::string> names) : imported(imported), names(std::move(names)) {}
+    std::any accept(NodeVisitor&, AsmContext&) override;
+};
+class DirAlign : public ParseObject {
+    public:
+    std::unique_ptr<ParseObject> expr;
+    explicit DirAlign(std::unique_ptr<ParseObject> expr) : expr(std::move(expr)) {}
+    std::any accept(NodeVisitor&, AsmContext&) override;
+};
 class DirTimes : public ParseObject {
     public:
     std::string symbol;

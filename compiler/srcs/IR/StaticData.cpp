@@ -1,4 +1,5 @@
 #include<IR/StaticData.hpp>
+#include<IR/IntegerMath.hpp>
 #include<IR/Float32.hpp>
 #include<IR/FloatEnvironment.hpp>
 #include<Visitors/Visitors.hpp>
@@ -36,7 +37,8 @@ struct Builder {
     std::map<std::string, std::optional<Object>> objects;
     std::map<std::string, uint32_t> objectSizes;
     explicit Builder(CompilerContext& context) : c(context) {
-        for (auto& symbol : c.symbols) if (symbol.kind == Symbol::Kind::Data)
+        for (auto& symbol : c.symbols) if (symbol.kind == Symbol::Kind::Data &&
+            symbol.storage != StorageClass::Extern && !symbol.scope)
             if (auto* variable = dynamic_cast<Variable*>(symbol.declaration)) {
                 declarations.emplace(symbol.irName, variable); objectSizes.emplace(symbol.irName, symbol.size);
             }
@@ -93,6 +95,7 @@ struct Builder {
         return v.symbol.empty() ? std::to_string(v.bits) : "(" + v.symbol + " + " + std::to_string(v.bits) + ")";
     }
     std::optional<Constant> convert(Constant v, const Type& to) {
+        if (v.type.bitSequence && !c.numeric(v.type)) v.type.name = "uint32";
         if (!v.symbol.empty()) {
             if (to.name == "bool") return Constant{0, to, "(" + text(v) + "!=0)"};
             if (floating(to) || c.sizeOf(to, {}) != 4) return {};
@@ -127,6 +130,7 @@ struct Builder {
                 const auto index = c.ir.globals.size();
                 e.text = "@.compound" + std::to_string(index);
                 c.ir.globals.push_back({e.text, e.type, c.sizeOf(e.type, e.token), {}, {}});
+                c.ir.globals[index].writable = !e.type.constQualified();
                 auto outer = std::move(data); data.clear();
                 const auto outerEnd = dataEnd; dataEnd = 0;
                 const bool initialized = initialize(e.type, e.operands[0].get(), 0);
@@ -159,6 +163,17 @@ struct Builder {
         }
         return {};
     }
+    std::optional<Constant> sequenceWord(Constant pointer, const Type& type, const Token& token) {
+        Type byte; byte.name = "uint8";
+        const auto bytes = type.bitSequence->storageBytes;
+        uint32_t bits = 0;
+        for (uint32_t i = bytes > 4 ? bytes - 4 : 0; i < bytes; ++i) {
+            auto at = pointer; at.bits += i;
+            auto part = load(at, byte, token); if (!part || !part->symbol.empty()) return {};
+            bits = (bits << 8) | part->bits;
+        }
+        return Constant{bits, type, {}};
+    }
     std::optional<Constant> eval(Expression& e) {
         if (e.kind == K::Integer || e.kind == K::Sizeof) return Constant{uint32_t(*c.constant(e)), e.type, {}};
         if (e.kind == K::Float) return Constant{float32Bits(e.text), e.type, {}};
@@ -167,13 +182,31 @@ struct Builder {
             const auto& s = c.symbols.at(e.symbol);
             if (s.kind == Symbol::Kind::Function || s.kind == Symbol::Kind::Section || e.type.kind == Type::Kind::Array)
                 return Constant{0, e.type, s.irName};
-            if (s.kind == Symbol::Kind::Data) return load(Constant{0, Type::pointer(e.type), s.irName}, e.type, e.token);
+            if (s.kind == Symbol::Kind::Data) {
+                Constant pointer{0, Type::pointer(e.type), s.irName};
+                return e.type.bitSequence && !c.numeric(e.type) ? sequenceWord(pointer, e.type, e.token) : load(pointer, e.type, e.token);
+            }
             return {};
+        }
+        if (e.kind == K::BitField) {
+            auto& owner = *e.operands[0];
+            auto pointer = owner.type.kind == Type::Kind::Pointer ? eval(owner) : address(owner);
+            if (!pointer) return {};
+            Type byte; byte.name = "uint8"; uint32_t bits = 0;
+            for (uint32_t done = 0; done < e.bitField->bitCount;) {
+                auto position = e.bitField->bitOffset + done;
+                auto take = std::min(8u - uint32_t(position % 8), e.bitField->bitCount - done);
+                auto at = *pointer; at.bits += uint32_t(position / 8);
+                auto part = load(at, byte, e.token); if (!part || !part->symbol.empty()) return {};
+                auto low = 8 - uint32_t(position % 8) - take;
+                bits = (bits << take) | ((part->bits >> low) & ((1u << take) - 1)); done += take;
+            }
+            return Constant{normalize(bits, e.type), e.type, {}};
         }
         if (e.kind == K::Member || e.kind == K::Index || (e.kind == K::Unary && e.text == "*")) {
             auto pointer = address(e); if (!pointer) return {};
             if (e.type.kind == Type::Kind::Array) { pointer->type = e.type; return pointer; }
-            return load(*pointer, e.type, e.token);
+            return e.type.bitSequence && !c.numeric(e.type) ? sequenceWord(*pointer, e.type, e.token) : load(*pointer, e.type, e.token);
         }
         if (e.kind == K::BitConcat && e.operands[0]->bitWidth && e.operands[1]->bitWidth) {
             auto left = eval(*e.operands[0]), right = eval(*e.operands[1]);
@@ -203,6 +236,7 @@ struct Builder {
             v = convert(*v, e.type); if (!v) return {};
             if (e.text == "-") v->bits = floating(e.type) ? v->bits ^ 0x80000000u : 0u - v->bits;
             else if (e.text == "~") v->bits = ~v->bits;
+            else if (e.text == "$") v->bits = integerSquareRoot(v->bits);
             else if (e.text != "+") return {};
             return v;
         }
@@ -211,6 +245,11 @@ struct Builder {
         const auto& op = e.text;
         if (a->symbol.empty() && ((op == "&&" && !truth(*a)) || (op == "||" && truth(*a)))) return Constant{uint32_t(op == "||"), e.type, {}};
         auto b = eval(*e.operands[1]); if (!b) return {};
+        if (op == "**") {
+            if (!a->symbol.empty() || !b->symbol.empty()) return {};
+            auto value = integerPower(a->bits, b->bits);
+            return value ? std::optional<Constant>{Constant{*value, e.type, {}}} : std::nullopt;
+        }
         if (op == "&&" || op == "||") {
             if (!a->symbol.empty() || !b->symbol.empty()) {
                 const auto left = a->symbol.empty() ? std::to_string(truth(*a)) : text(*a);
@@ -358,16 +397,29 @@ struct Builder {
     }
 };
 }
-void initializeStaticData(ParseResult& tree, CompilerContext& context) {
+void initializeStaticData(ParseResult&, CompilerContext& context) {
     FloatEnvironment environment;
     Builder builder{context};
-    for (auto& node : tree.declarations) if (auto* variable = dynamic_cast<Variable*>(node.get())) {
-        const auto& symbol = context.symbols.at(variable->symbol);
+    for (const auto& symbol : context.symbols) {
+        auto* variable = dynamic_cast<Variable*>(symbol.declaration);
+        if (symbol.kind != Symbol::Kind::Data || !variable) continue;
         IRGlobal global{symbol.irName, variable->type, symbol.size, symbol.address, symbol.section};
-        const auto& data = builder.object(symbol.irName);
-        if (data) { global.staticInitialized = true; global.data = builder.encode(*data); }
-        else context.errors.add(variable->initializer ? variable->initializer->token : variable->token, "semantic",
-            "global initializer must be a constant expression representable in the flat image (nonconstant or cyclic dependency)");
+        global.external = symbol.storage == StorageClass::Extern;
+        global.internal = symbol.privateLinkage;
+        global.uninitialized = symbol.scope || !variable->initializer;
+        // Runtime-initialized block statics need writable storage even when const.
+        global.writable = symbol.scope || !variable->type.constQualified();
+        if (!global.external && symbol.scope) global.staticInitialized = true; // Zero-filled; guarded initialization is in the function.
+        else if (!global.external) {
+            const auto& data = builder.object(symbol.irName);
+            if (data) {
+                global.staticInitialized = true; global.data = builder.encode(*data);
+                if (std::any_of(global.data.begin(), global.data.end(), [](const IRData& item) { return item.value != "0"; }))
+                    global.uninitialized = false;
+            }
+            else context.errors.add(variable->initializer ? variable->initializer->token : variable->token, "semantic",
+                "global initializer must be a constant expression representable in static storage (nonconstant or cyclic dependency)");
+        }
         context.ir.globals.push_back(std::move(global));
     }
     for (auto& string : builder.strings) context.ir.strings.push_back(std::move(string));

@@ -7,7 +7,7 @@
     { "include": "#types" }, { "include": "#keywords" }, { "include": "#numbers" },
     { "name": "entity.name.type.tkyc", "match": "(?<=\\bstruct\\s)[A-Za-z_][A-Za-z_0-9]*" },
     { "name": "entity.name.function.tkyc", "match": "\\b[A-Za-z_][A-Za-z_0-9]*(?=\\s*\\()" },
-    { "name": "keyword.operator.tkyc", "match": "\\.\\.\\.|<<=?|>>=?|->|:|@|[+*/%=&|^!<>~-]=?|\\+\\+|--" }
+    { "name": "keyword.operator.tkyc", "match": "\\.\\.\\.|\\*\\*=?|<<=?|>>=?|->|:|@|\\$|[+*/%=&|^!<>~-]=?|\\+\\+|--" }
   ],
   "repository": {
     "comments": { "patterns": [
@@ -19,7 +19,7 @@
       { "name": "string.quoted.single.tkyc", "begin": "'", "end": "'|$", "patterns": [{ "name": "constant.character.escape.tkyc", "match": "\\\\(?:x[0-9a-fA-F]+|[0-7]{1,3}|.)" }] }
     ] },
     "types": { "name": "storage.type.tkyc", "match": "\\b(?:void|char|bool|u?int(?:8|16|32)?|float(?:32)?)\\b" },
-    "keywords": { "name": "keyword.control.tkyc", "match": "\\b(?:struct|funcptr|const|sizeof|if|else|for|while|switch|case|default|break|return|import|__interrupt|__freestanding|ADDRESS|SECTION|ALIGN|NONE)\\b" },
+    "keywords": { "name": "keyword.control.tkyc", "match": "\\b(?:struct|funcptr|bitseq|const|static|extern|private|sizeof|if|else|for|while|switch|case|default|break|return|import|__interrupt|__freestanding|__entry|ADDRESS|SECTION|DEFAULT|ALIGN|NONE)\\b" },
     "numbers": { "name": "constant.numeric.tkyc", "match": "\\b(?:0[xX][0-9a-fA-F]+|0[bB][01]+|[0-9]+(?:\\.[0-9]+)?)\\b" },
     "preprocessor": { "name": "meta.preprocessor.tkyc", "begin": "^\\s*(#)\\s*(define)\\b", "end": "$", "beginCaptures": { "1": { "name": "punctuation.definition.directive.tkyc" }, "2": { "name": "keyword.control.directive.tkyc" } }, "patterns": [{ "include": "#comments" }, { "include": "#strings" }, { "include": "#numbers" }] },
     "assembly": { "patterns": [
@@ -31,7 +31,7 @@
       { "include": "#comments" }, { "include": "#strings" }, { "include": "#numbers" },
       { "name": "variable.language.register.tkyc", "match": "(?i)\\b(?:[a-f][hlx]|e[a-f]x|pc|si|di|sp|bp|cs|ss|ds|ivtr)\\b" },
       { "name": "entity.name.label.tkyc", "match": "\\b[A-Za-z_][A-Za-z_0-9]*(?=:)" },
-      { "name": "keyword.other.instruction.tkyc", "match": "(?i)\\b(?:mov|set|lea|push|pop|pshall|popall|call|ret|iret|jmp|j[a-z]+|cmp|add|sub|mul|div|mod|and|or|xor|not|shl|shr|hlt|nop|int)\\b" }
+      { "name": "keyword.other.instruction.tkyc", "match": "(?i)\\b(?:mov|set|lea|push|pop|pshall|popall|call|ret|iret|jmp|j[a-z]+|cmp|add|sub|mul|div|pow|sqrt|mod|and|or|xor|not|shl|shr|hlt|nop|int|smode|amode)\\b" }
     ] }
   }
 }

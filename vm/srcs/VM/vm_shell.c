@@ -9,6 +9,7 @@
 #include<VM/vm.h>
 #include<VM/vm_settings.h>
 #include<VM/disk_image.h>
+#include<Timing/clock.h>
 
 // Disk positions/counts use sN for sectors, otherwise bytes. Decimal and 0x
 // hexadecimal numbers are accepted; a leading zero does not imply octal.
@@ -187,6 +188,7 @@ void vm_debug_shell() {
         vm_run_shell_command(buff);
         printf("\n");
     }
+    clock_reset();
 }
 
 void vm_run_shell_command(char* command) {

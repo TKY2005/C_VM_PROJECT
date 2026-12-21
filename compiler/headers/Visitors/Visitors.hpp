@@ -27,12 +27,15 @@ struct TypeDefinition {
 struct Symbol {
     enum class Kind { Data, Function, Parameter, Local, Section };
     Kind kind = Kind::Data;
-    std::string name, irName, section;
+    std::string name, irName, section, assemblyName;
     size_t scope = 0, ownerFunction = 0;
     Type type;
     std::optional<Signature> signature;
     std::optional<uint32_t> address;
     uint32_t size = 0, offset = 0;
+    bool referenced = false;
+    bool privateLinkage = false;
+    StorageClass storage = StorageClass::Automatic;
     ParseObject* declaration = nullptr;
 };
 class CompilerContext {
@@ -42,11 +45,16 @@ class CompilerContext {
     std::map<std::string, TypeDefinition> types;
     std::vector<Symbol> symbols {Symbol{}}; // ID zero is the unresolved sentinel.
     std::map<std::pair<size_t, std::string>, size_t> symMap;
+    std::map<std::pair<size_t, std::string>, Token> bindingTokens;
+    // Imported names share linkage without leaking a block declaration's visibility.
+    std::map<std::string, size_t> externalVariables;
     // Record before initializer normalization can discard source expressions.
     struct ResolvedReference { Token token; ParseObject* declaration; };
     std::vector<ResolvedReference> references;
     IRModule ir;
     OptimizationLevel optimization = OptimizationLevel::O0;
+    bool objectOutput = false;
+    size_t entryFunction = 0;
     std::map<std::string, FrameLayout> frames;
     std::string typeKey(size_t scope, const std::string& name) const;
     Type resolve(Type type, size_t scope, const Token& token);
@@ -58,6 +66,8 @@ class CompilerContext {
     void layoutType(const std::string& key, const Token& token);
     size_t lookup(size_t scope, const std::string& name) const;
     size_t define(Symbol symbol, const Token& token);
+    size_t declareVariable(Variable& node, size_t ownerFunction = 0);
+    void validateDefinitions();
     std::optional<int64_t> constant(Expression& expression);
     std::optional<Signature> signature(const Type& type) const;
     bool numeric(const Type&) const;
@@ -120,6 +130,7 @@ class IRGeneratorVisitor : public NodeVisitor {
     private:
     IRFunction* function = nullptr;
     size_t blockIndex = 0, nextValue = 0, nextLabel = 0;
+    bool staticInitializer = false;
     std::vector<std::string> breakTargets;
     std::string emit(const std::string&, const Type&, std::vector<std::string>, const Token&, bool value = true);
     std::string label();
@@ -143,6 +154,17 @@ class IRGeneratorVisitor : public NodeVisitor {
     std::string storeBits(const BitTarget&, std::string, const Token&, std::string current = {});
     std::string literal(Expression&, CompilerContext&);
     std::string convert(std::string, const Type&, const Type&, const Token&);
+    std::string allocate(const Type&, uint32_t, const Token&);
+    struct PackedTarget {
+        std::string pointer;
+        Type backing, field;
+        uint64_t offset = 0;
+        uint32_t count = 0, bytes = 0;
+        bool primitive = false;
+    };
+    PackedTarget packedTarget(Expression&, CompilerContext&);
+    std::string readPacked(const PackedTarget&, const Token&);
+    std::string writePacked(const PackedTarget&, std::string, const Token&);
     void initialize(const std::string&, const Type&, Expression&, CompilerContext&);
     void defaults(const std::string&, const Type&, const Token&, CompilerContext&, uint32_t begin = 0,
                   std::optional<uint32_t> end = {});

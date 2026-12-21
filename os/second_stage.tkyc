@@ -1,9 +1,30 @@
 [ADDRESS 0x2a00]
 
+#define BOOT_CATALOG_LBA 40
+#define DISK_OPER_READ 0x01
+
+#define COLOR_WHITE	0xffffffff
+#define COLOR_RED 	0xff0000ff
+#define COLOR_GREEN 0x00ff00ff
+#define COLOR_BLUE	0x0000ffff
+#define COLOR_BLACK	0x00000000
+
+#define CATALOG_MAGIC 0xFA0A
+
 void second_stage() {
-    bprintmsg(x, 0xffffffff, 0);
+    bprintmsg("Checking the boot catalog.", COLOR_WHITE, COLOR_BLACK);
+
+    void* kernel = 0x19000;
+    void* kernel_start = 0x500;
+
+    disk_read(0, 10, 10, kernel);
+
     __asm {
-        jmp $
+        mov cs, kernel
+        mov ds, kernel + 10 * 1024
+        mov ss, ds
+        smode
+        jmp kernel_start
     }
 }
 
@@ -14,6 +35,66 @@ void bprintmsg(char* msg, uint foreground, uint background) {
         mov eex, background
         mov ah, 2
         int 0x1
+    }
+}
+
+__freestanding int disk_read(uint8 did, uint16 sector_count, uint32 LBA, uint8* dest) {
+    __asm {
+        push bp
+        mov bp, sp
+        sub sp, __frame_bytes
+    }
+    
+    uint32 oper = sector_count[:] @ did[:] @ DISK_OPER_READ[0 : 7];
+    int result;
+    __asm {
+        mov si, dest
+        mov edx, LBA
+        mov eex, oper
+        mov ah, 0
+        mov al, 0
+        int 0x2
+        mov result, edx
+    }
+
+    __asm {
+        mov eax, edx
+        mov sp, bp
+        pop bp
+        ret
+    }
+}
+
+__freestanding uint32 io_read(uint8 port) {
+    __asm {
+        push bp
+        mov bp, sp
+        sub sp, __frame_bytes
+
+        mov al, port
+        inp eax, al
+
+        mov sp, bp
+        pop bp
+        ret
+    }
+}
+
+__freestanding void io_write(uint8 port, uint32 data) {
+    __asm {
+        push bp
+        mov bp, sp
+        sub sp, __frame_bytes
+
+        push eax
+        xor eax, eax
+        mov al, port
+        outp eax, data
+        pop eax
+
+        mov sp, bp
+        pop bp
+        ret
     }
 }
 

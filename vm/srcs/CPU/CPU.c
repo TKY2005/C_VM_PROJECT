@@ -51,11 +51,15 @@ CPU* CPU_init(union registerfile* regfile, instruction* ins_set) {
 void CPU_reset_state(CPU* cpu) {
     cpu->current_instruction_pc = 0;
     memset(cpu->registers, 0, sizeof(*cpu->registers));
-    cpu->state->CPU_RUNNING = 0;
+    /*cpu->state->CPU_RUNNING = 0;
     atomic_store(&cpu->state->CPU_HALTED, 0);
     cpu->state->CPU_INTERRUPTED = 0;
     cpu->state->CPU_INTERRUPT_LINE_ENABLE = 0;
     cpu->state->CPU_PREVILEGED_MODE = 0;
+    cpu->state->CPU_EXCEPTION_DELIVERY_STATE = CPU_DELIVERY_CLEAR;
+    cpu->state->CPU_SEG_MODE_ACTIVE = 0;
+    cpu->state->CPU_SEG_MODE = 0;*/
+    memset(cpu->state, 0, sizeof(CPU_STATE));
     atomic_store(&cpu->cycles_count, 0);
 }
 
@@ -77,7 +81,8 @@ int CPU_run(CPU* cpu, memory* mem) {
     while (cpu->state->CPU_RUNNING && !cpu->state->CPU_HALTED && !vm_reset_pending()) {
 
         uint8_t opcode = 0;
-        int read = mem_read_byte(mem, cpu->registers->PC, &opcode);
+        //int read = mem_read_byte(mem, cpu->registers->PC, &opcode);
+        int read = CPU_read_byte(cpu, mem, cpu->registers->PC, SEGMENT_CS_RELATIVE, &opcode);
 
         if (read == MEM_READ_FAILURE) {
             // error handling
@@ -156,6 +161,99 @@ void CPU_step_e(void** arg) {
     return;
 }
 
+uint32_t CPU_calc_segmented_addr(union registerfile* regs, uint8_t segment, uint32_t offset) {
+    uint32_t base = 0x00;
+    switch (segment) {
+        case SEGMENT_CS_RELATIVE:
+            base = regs->CS;
+            break;
+        case SEGMENT_DS_RELATIVE:
+            base = regs->DS;
+            break;
+        case SEGMENT_SS_RELATIVE:
+            base = regs->SS;
+            break;
+        default:
+            base = 0;
+            break;
+    }
+
+    return base + offset;
+    
+}
+
+// SEGMENT_UNDEFINED explicitly bypasses segmentation for absolute accesses.
+static uint32_t CPU_resolve_addr(CPU* cpu, uint32_t addr, uint8_t segment) {
+    if (!cpu->state->CPU_SEG_MODE || segment == SEGMENT_UNDEFINED) return addr;
+    return CPU_calc_segmented_addr(cpu->registers, segment, addr);
+}
+
+// The encoded base selects the segment; index-only and direct operands use DS.
+static uint8_t CPU_operand_segment(const ins_encoding* ins) {
+    if (!ins->dispinfo.reg_enable) return SEGMENT_DS_RELATIVE;
+    switch (ins->dispinfo.base) {
+        case CS:
+        case DS:
+        case SS:
+            return SEGMENT_UNDEFINED;
+        case SP:
+        case BP:
+            return SEGMENT_SS_RELATIVE;
+        case SI:
+        case DI:
+        default:
+            return SEGMENT_DS_RELATIVE;
+    }
+}
+
+int CPU_read_byte(CPU* cpu, memory* mem, uint32_t addr, uint8_t segment, uint8_t* result) {
+    return mem_read_byte(mem, CPU_resolve_addr(cpu, addr, segment), result);
+}
+
+int CPU_write_byte(CPU* cpu, memory* mem, uint32_t addr, uint8_t segment, uint8_t val) {
+    return mem_write_byte(mem, CPU_resolve_addr(cpu, addr, segment), val);
+}
+
+int CPU_read_word(CPU* cpu, memory* mem, uint32_t addr, uint8_t segment, uint16_t* result) {
+    return mem_read_word(mem, CPU_resolve_addr(cpu, addr, segment), result);
+}
+
+int CPU_read_dword(CPU* cpu, memory* mem, uint32_t addr, uint8_t segment, uint32_t* result) {
+    return mem_read_dword(mem, CPU_resolve_addr(cpu, addr, segment), result);
+}
+
+int CPU_write_word(CPU* cpu, memory* mem, uint32_t addr, uint8_t segment, uint16_t val) {
+    return mem_write_word(mem, CPU_resolve_addr(cpu, addr, segment), val);
+}
+
+int CPU_write_dword(CPU* cpu, memory* mem, uint32_t addr, uint8_t segment, uint32_t val) {
+    return mem_write_dword(mem, CPU_resolve_addr(cpu, addr, segment), val);
+}
+
+int CPU_read_byte_e(CPU* cpu, memory* mem, uint32_t addr, uint8_t segment, uint8_t* result, vm_func_event e, void** args) {
+    return mem_read_byte_e(mem, CPU_resolve_addr(cpu, addr, segment), result, e, args);
+}
+
+int CPU_read_word_e(CPU* cpu, memory* mem, uint32_t addr, uint8_t segment, uint16_t* result, vm_func_event e, void** args) {
+    return mem_read_word_e(mem, CPU_resolve_addr(cpu, addr, segment), result, e, args);
+}
+
+int CPU_read_dword_e(CPU* cpu, memory* mem, uint32_t addr, uint8_t segment, uint32_t* result, vm_func_event e, void** args) {
+    return mem_read_dword_e(mem, CPU_resolve_addr(cpu, addr, segment), result, e, args);
+}
+
+int CPU_write_byte_e(CPU* cpu, memory* mem, uint32_t addr, uint8_t segment, uint8_t val, vm_func_event e, void** args) {
+    return mem_write_byte_e(mem, CPU_resolve_addr(cpu, addr, segment), val, e, args);
+}
+
+int CPU_write_word_e(CPU* cpu, memory* mem, uint32_t addr, uint8_t segment, uint16_t val, vm_func_event e, void** args) {
+    return mem_write_word_e(mem, CPU_resolve_addr(cpu, addr, segment), val, e, args);
+}
+
+int CPU_write_dword_e(CPU* cpu, memory* mem, uint32_t addr, uint8_t segment, uint32_t val, vm_func_event e, void** args) {
+    return mem_write_dword_e(mem, CPU_resolve_addr(cpu, addr, segment), val, e, args);
+}
+
 int CPU_read_operand_bytes(CPU* cpu, memory* mem, ins_encoding* ins) {
 
     int oper = CPU_read_opertype(cpu, mem, ins);
@@ -207,18 +305,18 @@ int CPU_read_operand_bytes(CPU* cpu, memory* mem, ins_encoding* ins) {
 
 int CPU_read_opertype(CPU* cpu, memory* mem, ins_encoding* ins) {
 
-    int read = mem_read_byte(mem, CPU_step(cpu), &ins->operand_types);
-    return read;
+    //int read = mem_read_byte(mem, CPU_step(cpu), &ins->operand_types);
+    return CPU_read_byte(cpu, mem, CPU_step(cpu), SEGMENT_CS_RELATIVE, &ins->operand_types);
 }
 int CPU_read_regselect(CPU* cpu, memory* mem, ins_encoding* ins) {
 
-    int read = mem_read_byte(mem, CPU_step(cpu), &ins->register_select);
-    return read;
+    //int read = mem_read_byte(mem, CPU_step(cpu), &ins->register_select);
+    return CPU_read_byte(cpu, mem, CPU_step(cpu), SEGMENT_CS_RELATIVE, &ins->register_select);
 }
 int CPU_read_dispinfo(CPU* cpu, memory* mem, ins_encoding* ins) {
 
-    int read = mem_read_byte(mem, CPU_step(cpu), &ins->displacement_info);
-    return read;
+    //int read = mem_read_byte(mem, CPU_step(cpu), &ins->displacement_info);
+    return CPU_read_byte(cpu, mem, CPU_step(cpu), SEGMENT_CS_RELATIVE, &ins->displacement_info);
 }
 
 int CPU_advance_next(CPU* cpu, memory* mem, ins_encoding* ins) {
@@ -229,39 +327,132 @@ int CPU_advance_next(CPU* cpu, memory* mem, ins_encoding* ins) {
 }
 
 int CPU_read_imm8(CPU* cpu, memory* mem, ins_encoding* ins) {
-    return mem_read_byte_e(mem, cpu->registers->PC, (uint8_t*) &ins->imm_val, CPU_step_e, (void*) &cpu);
+    //return mem_read_byte_e(mem, cpu->registers->PC, (uint8_t*) &ins->imm_val, CPU_step_e, (void*) &cpu);
+    return CPU_read_byte_e(cpu, mem, cpu->registers->PC, SEGMENT_CS_RELATIVE, (uint8_t*) &ins->imm_val, CPU_step_e, (void*) &cpu);
 }
 int CPU_read_imm16(CPU* cpu, memory* mem, ins_encoding* ins) {
-    return mem_read_word_e(mem, cpu->registers->PC, (uint16_t*) &ins->imm_val, CPU_step_e, (void*) &cpu);
+    //return mem_read_word_e(mem, cpu->registers->PC, (uint16_t*) &ins->imm_val, CPU_step_e, (void*) &cpu);
+    return CPU_read_word_e(cpu, mem, cpu->registers->PC, SEGMENT_CS_RELATIVE, (uint16_t*) &ins->imm_val, CPU_step_e, (void*) &cpu);
 }
 int CPU_read_imm32(CPU* cpu, memory* mem, ins_encoding* ins) {
-    return mem_read_dword_e(mem, cpu->registers->PC, &ins->imm_val, CPU_step_e, (void*) &cpu);
+    //return mem_read_dword_e(mem, cpu->registers->PC, &ins->imm_val, CPU_step_e, (void*) &cpu);
+    return CPU_read_dword_e(cpu, mem, cpu->registers->PC, SEGMENT_CS_RELATIVE, &ins->imm_val, CPU_step_e, (void*) &cpu);
 }
 
 int CPU_interrupt(CPU* cpu, memory* mem, uint8_t icode) {
-    uint32_t interrupt_addr = 0;
-    CPU_stack_push(cpu, mem, cpu->registers->PC);
-    CPU_stack_push(cpu, mem, cpu->registers->CS);
-    CPU_push_flags(cpu, mem);
-
-    reg_clear_flags(cpu->registers, FLG_I);
 
     uint32_t ivtr_base = cpu->registers->IVTR;
 
-    uint32_t interrupt_index = ivtr_base + (icode * 4);
-    mem_read_dword(mem, interrupt_index, &interrupt_addr);
+    uint32_t interrupt_index = 0;
 
-    CPU_jump_addr(cpu, interrupt_addr);
+    if (cpu->state->CPU_SEG_MODE) {
+        uint32_t seg        = 0;
+        uint32_t offset     = 0;
+        uint8_t attr        = 0;
+
+        interrupt_index = ivtr_base + (icode * 12);
+
+        if (mem_read_dword(mem, interrupt_index, &seg) != MEM_READ_SUCCESS ) {
+            return CPU_exception(cpu, mem, CPU_EXCEPTION_INTERRUPT_DELIVERY);
+        }
+        if (mem_read_dword(mem, interrupt_index + 4, &offset) != MEM_READ_SUCCESS){
+            return CPU_exception(cpu, mem, CPU_EXCEPTION_INTERRUPT_DELIVERY);
+        }
+        if (mem_read_byte(mem, interrupt_index + 8, &attr) != MEM_READ_SUCCESS) {
+            return CPU_exception(cpu, mem, CPU_EXCEPTION_INTERRUPT_DELIVERY);
+        }
+
+        if ((attr & INTERRUPT_ATTR_PRESENT) == 0) {
+            return CPU_exception(cpu, mem, CPU_EXCEPTION_CORRUPT_IVT_ENTRY);
+        }
+
+        // check for false positives
+        if ((attr & INTERRUPT_ATTR_RESERVED) != 0) {
+            return CPU_exception(cpu, mem, CPU_EXCEPTION_CORRUPT_IVT_ENTRY);
+        }
+
+        if (CPU_stack_push(cpu, mem, cpu->registers->PC) != MEM_WRITE_SUCCESS) {
+            return CPU_exception(cpu, mem, CPU_EXCEPTION_FAILED_ENTRY);
+        }
+        if (CPU_stack_push(cpu, mem, cpu->registers->CS) != MEM_WRITE_SUCCESS) {
+            return CPU_exception(cpu, mem, CPU_EXCEPTION_FAILED_ENTRY);
+        }
+        if (CPU_push_flags(cpu, mem) != MEM_WRITE_SUCCESS) {
+            return CPU_exception(cpu, mem, CPU_EXCEPTION_FAILED_ENTRY);
+        }
+
+        // interrupt gate clears the interrupt flag. trap gate preserves it.
+        if ((attr & INTERRUPT_ATTR_TRAP_GATE) == 0) {
+            reg_clear_flags(cpu->registers, FLG_I);
+        }
+
+        cpu->registers->CS = seg;
+        CPU_jump_addr(cpu, offset);
+    }
+    else { // absolute mode interrupts
+        uint32_t interrupt_addr = 0;
+        interrupt_index = ivtr_base + (icode * 4);
+        if(mem_read_dword(mem, interrupt_index, &interrupt_addr) != MEM_READ_SUCCESS) {
+            return CPU_exception(cpu, mem, CPU_EXCEPTION_INTERRUPT_DELIVERY);
+        }
+
+        if (CPU_stack_push(cpu, mem, cpu->registers->PC) != MEM_WRITE_SUCCESS) {
+            return CPU_exception(cpu, mem, CPU_EXCEPTION_FAILED_ENTRY);
+        }
+        if (CPU_stack_push(cpu, mem, cpu->registers->CS) != MEM_WRITE_SUCCESS) {
+            return CPU_exception(cpu, mem, CPU_EXCEPTION_FAILED_ENTRY);
+        }
+        if (CPU_push_flags(cpu, mem) != MEM_WRITE_SUCCESS) {
+            return CPU_exception(cpu, mem, CPU_EXCEPTION_FAILED_ENTRY);
+        }
+        reg_clear_flags(cpu->registers, FLG_I);
+        CPU_jump_addr(cpu, interrupt_addr);
+    }
 }
 
 int CPU_exception(CPU* cpu, memory* mem, uint8_t expcode) {
     cpu->registers->PCEXCEP = cpu->current_instruction_pc;
     cpu->registers->EXPREG = expcode;
-    CPU_interrupt(cpu, mem, CPU_EXCEPTION_HANDLER_IDX);
+
+    switch (cpu->state->CPU_EXCEPTION_DELIVERY_STATE) {
+        case CPU_DELIVERY_CLEAR: {
+            cpu->state->CPU_EXCEPTION_DELIVERY_STATE = CPU_DELIVERY_EXCEPTION;
+            CPU_interrupt(cpu, mem, CPU_EXCEPTION_HANDLER_IDX);
+            break;
+        }
+        case CPU_DELIVERY_EXCEPTION: {
+            cpu->state->CPU_EXCEPTION_DELIVERY_STATE = CPU_DELIVERY_DF;
+            uint8_t icode = 0;
+            switch(expcode) { // temp arrangement. different exceptions can lead to different escalations.
+                case CPU_EXCEPTION_DIVZERO:
+                case CPU_EXCEPTION_INVOP:
+                case CPU_EXCEPTION_CONVERSION:
+                case CPU_EXCEPTION_INTERRUPT_DELIVERY:
+                case CPU_EXCEPTION_CORRUPT_IVT_ENTRY:
+                case CPU_EXCEPTION_FAILED_ENTRY:
+                    icode = CPU_DF_INTERRUPT_DELIVERY;
+                    break;
+
+                default:
+                    break;
+            }
+            cpu->registers->EXPREG = icode;
+            CPU_interrupt(cpu, mem, CPU_DOUBLE_FAULT_HANDLER_IDX);
+            break;
+        }
+        case CPU_DELIVERY_DF:
+            // we can add some diagnostic info later.
+            printf("TRIPLE FAULT ENCOUNTERED. EXECUTION HALTED.\n");
+            reg_set_flags(cpu->registers, FLG_T);
+            vm_debug_shell();
+            vm_request_reset();
+            return 0;
+    }
+    cpu->state->CPU_EXCEPTION_DELIVERY_STATE = CPU_DELIVERY_CLEAR;
 }
 
 int CPU_push_flags(CPU* cpu, memory* mem) {
-    CPU_stack_push(cpu, mem, cpu->registers->rflags);
+    return CPU_stack_push(cpu, mem, cpu->registers->rflags);
 }
 
 int CPU_pop_flags(CPU* cpu, memory* mem) {
@@ -283,26 +474,27 @@ int CPU_get_regcode_8bit(REG_SELECT* reg, uint8_t operselect) {
 }
 
 int CPU_deref_sym(CPU* cpu, memory* mem, ins_encoding* ins, uint32_t* result) {
-    if (CPU_destsize_8(ins->opertype.dest_type)) return mem_read_byte(mem, ins->sym, (uint8_t*) result);
-    if (CPU_destsize_16(ins->opertype.dest_type)) return mem_read_word(mem, ins->sym, (uint16_t*) result);
-    if (CPU_destsize_32(ins->opertype.dest_type)) return mem_read_dword(mem, ins->sym, result);
-    else return mem_read_dword(mem, ins->sym, result);
+    if (CPU_destsize_8(ins->opertype.dest_type)) return CPU_read_byte(cpu, mem, ins->sym, SEGMENT_DS_RELATIVE, (uint8_t*) result);
+    if (CPU_destsize_16(ins->opertype.dest_type)) return CPU_read_word(cpu, mem, ins->sym, SEGMENT_DS_RELATIVE, (uint16_t*) result);
+    return CPU_read_dword(cpu, mem, ins->sym, SEGMENT_DS_RELATIVE, result);
 }
 
 int CPU_stack_push(CPU* cpu, memory* mem, uint32_t val) {
     cpu->registers->SP -= 4;
-    int wr = mem_write_dword(mem, cpu->registers->SP, val);
-    return wr;
+    //int wr = mem_write_dword(mem, cpu->registers->SP, val);
+    return CPU_write_dword(cpu, mem, cpu->registers->SP, SEGMENT_SS_RELATIVE, val);
 }
 
 int CPU_stack_pop(CPU* cpu, memory* mem, uint32_t* result) {
-    int rd = mem_read_dword(mem, cpu->registers->SP, result);
+    //int rd = mem_read_dword(mem, cpu->registers->SP, result);
+    int rd = CPU_read_dword(cpu, mem, cpu->registers->SP, SEGMENT_SS_RELATIVE, result);
     cpu->registers->SP += 4;
     return rd;
 }
 
 void CPU_jump_addr(CPU* cpu, uint32_t jmpaddr) {
     cpu->registers->PC = jmpaddr - 1; // sub 1 because the PC is auto incremented after each instruction
+    cpu->state->CPU_SEG_MODE = cpu->state->CPU_SEG_MODE_ACTIVE;
 }
 
 int CPU_branch_condition(CPU* cpu, branch_condition condition) {
@@ -473,11 +665,13 @@ uint64_t CPU_get_cycles(CPU* cpu){
 }
 
 int CPU_read_displacement_value(CPU* cpu, memory* mem, ins_encoding* ins) {
-    return mem_read_dword_e(mem, cpu->registers->PC, &ins->disp_val, CPU_step_e, (void*) &cpu);
+    //return mem_read_dword_e(mem, cpu->registers->PC, &ins->disp_val, CPU_step_e, (void*) &cpu);
+    return CPU_read_dword_e(cpu, mem, cpu->registers->PC, SEGMENT_CS_RELATIVE, &ins->disp_val, CPU_step_e, (void*) &cpu);
 }
 
 int CPU_read_sym(CPU* cpu, memory* mem, ins_encoding* ins) {
-    return mem_read_dword_e(mem, cpu->registers->PC, &ins->sym, CPU_step_e, (void*) &cpu);
+    //return mem_read_dword_e(mem, cpu->registers->PC, &ins->sym, CPU_step_e, (void*) &cpu);
+    return CPU_read_dword_e(cpu, mem, cpu->registers->PC, SEGMENT_CS_RELATIVE, &ins->sym, CPU_step_e, (void*) &cpu);
 }
 
 
@@ -511,13 +705,13 @@ uint32_t CPU_decode_dest(CPU* cpu, memory* mem, ins_encoding* ins) {
         uint32_t addr = CPU_calc_addr(cpu, ins);
         switch (ins->opertype.dest_type) {
             case MEM8:
-                mem_read_byte(mem, addr, (uint8_t*) &val);
+                CPU_read_byte(cpu, mem, addr, CPU_operand_segment(ins), (uint8_t*) &val);
                 break;
             case MEM16:
-                mem_read_word(mem, addr, (uint16_t*) &val);
+                CPU_read_word(cpu, mem, addr, CPU_operand_segment(ins), (uint16_t*) &val);
                 break;
             case MEM32:
-                mem_read_dword(mem, addr, &val);
+                CPU_read_dword(cpu, mem, addr, CPU_operand_segment(ins), &val);
                 break;
             
         }
@@ -561,13 +755,13 @@ uint32_t CPU_decode_src(CPU* cpu, memory* mem, ins_encoding* ins) {
         uint32_t addr = CPU_calc_addr(cpu, ins);
         switch (ins->opertype.src_type) {
             case MEM8:
-                mem_read_byte(mem, addr, (uint8_t*) &val);
+                CPU_read_byte(cpu, mem, addr, CPU_operand_segment(ins), (uint8_t*) &val);
                 break;
             case MEM16:
-                mem_read_word(mem, addr, (uint16_t*) &val);
+                CPU_read_word(cpu, mem, addr, CPU_operand_segment(ins), (uint16_t*) &val);
                 break;
             case MEM32:
-                mem_read_dword(mem, addr, &val);
+                CPU_read_dword(cpu, mem, addr, CPU_operand_segment(ins), &val);
                 break;
             
         }
@@ -618,13 +812,13 @@ int CPU_write_dest(CPU* cpu, memory* mem, ins_encoding* ins, uint32_t val) {
 
         switch(ins->opertype.dest_type) {
             case MEM8:
-            mem_write_byte(mem, addr, (uint8_t) val);
+            CPU_write_byte(cpu, mem, addr, CPU_operand_segment(ins), (uint8_t) val);
             break;
             case MEM16:
-            mem_write_word(mem, addr, (uint16_t) val);
+            CPU_write_word(cpu, mem, addr, CPU_operand_segment(ins), (uint16_t) val);
             break;
             case MEM32:
-            mem_write_dword(mem, addr, val);
+            CPU_write_dword(cpu, mem, addr, CPU_operand_segment(ins), val);
             break;
         }
     }
@@ -655,15 +849,15 @@ int CPU_read_sized_operand(CPU* cpu, memory* mem, ins_encoding* ins,
     int read;
     if (type == MEM8) {
         uint8_t byte = 0;
-        read = mem_read_byte(mem, addr, &byte);
+        read = CPU_read_byte(cpu, mem, addr, CPU_operand_segment(ins), &byte);
         *value = byte;
     }
     else if (type == MEM16) {
         uint16_t word = 0;
-        read = mem_read_word(mem, addr, &word);
+        read = CPU_read_word(cpu, mem, addr, CPU_operand_segment(ins), &word);
         *value = word;
     }
-    else read = mem_read_dword(mem, addr, value);
+    else read = CPU_read_dword(cpu, mem, addr, CPU_operand_segment(ins), value);
     if (read == MEM_READ_FAILURE) {
         CPU_fail(cpu, "Invalid conversion operand read.");
         return 0;
@@ -675,7 +869,8 @@ int CPU_write_conversion_result(CPU* cpu, memory* mem, ins_encoding* ins, uint32
     if (CPU_dest_is_mem(ins->opertype.dest_type)) {
         uint32_t addr = CPU_calc_addr(cpu, ins);
         int write = ins->opertype.dest_type == MEM16 ?
-            mem_write_word(mem, addr, (uint16_t)value) : mem_write_dword(mem, addr, value);
+            CPU_write_word(cpu, mem, addr, CPU_operand_segment(ins), (uint16_t)value) :
+            CPU_write_dword(cpu, mem, addr, CPU_operand_segment(ins), value);
         if (write == MEM_WRITE_FAILURE) {
             CPU_fail(cpu, "Invalid conversion operand write.");
             return 0;
@@ -785,7 +980,7 @@ int CPU_read_float_operands(CPU* cpu, memory* mem, ins_encoding* ins, uint32_t* 
     if (!CPU_read_sized_operand(cpu, mem, ins, 0, left)) return 0;
     if (source == NUMBER) *right = ins->imm_val;
     else if (source == UNKNOWN) {
-        if (mem_read_dword(mem, ins->sym, right) == MEM_READ_FAILURE) {
+        if (CPU_read_dword(cpu, mem, ins->sym, SEGMENT_DS_RELATIVE, right) == MEM_READ_FAILURE) {
             CPU_fail(cpu, "Invalid floating-point symbol read.\n");
             return 0;
         }
@@ -862,10 +1057,9 @@ uint32_t CPU_calc_addr(CPU* cpu, ins_encoding* ins) {
             index = reg_read_dw(cpu->registers, CPU_get_reg_idx(ins->dispinfo.index) / 4);
 
         if (ins->dispinfo.base != BASE_UNSELECTED)
-            base = reg_read_dw(cpu->registers ,CPU_get_base_idx(ins->dispinfo.base) / 4);
+            base = reg_read_dw(cpu->registers, CPU_get_base_idx(ins->dispinfo.base) / 4);
     }
-    uint32_t addr = base + (index * scale) + ins->disp_val;
-    return addr;
+    return base + (index * scale) + ins->disp_val;
 }
 
 int CPU_get_reg_idx(int idx) {

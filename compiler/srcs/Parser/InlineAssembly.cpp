@@ -26,7 +26,7 @@ const std::map<std::string, unsigned>& instructions() {
     static const auto table = [] {
         std::map<std::string, unsigned> result;
         const char* groups[] = {
-            "ext nop outs ret end outsw lenw clc clo clz cln cli slc slo slz sln sli iret hlt dbg clrf clp slp pshall popall",
+            "ext nop outs ret end outsw lenw clc clo clz cln cli slc slo slz sln sli iret hlt dbg clrf clp slp pshall popall smode amode",
             "out sqrt cti inc dec len str inps push pop call cale calne cal calle calg calge calb jmp je jne jl jle jg jge jb not nor loop int outc jc jo jnc jno calc calo calnc calno ja jae jbe cala calae calbe livt excep ctf getf jp jnp calp calnp pcreq",
             "set mov add sub mul div pow rnd la inp and or xor nand cmp shl shr outp rem movsx fadd fsub fmul fdiv fmod fcmp"
         };
@@ -96,7 +96,8 @@ struct Analyzer {
     size_t symbol(const std::string& name) const {
         const auto id = c.lookup(node.scope, name);
         if (!id) fail("undefined inline assembly name: " + name);
-        const auto& s = c.symbols[id];
+        auto& s = c.symbols[id];
+        s.referenced = true;
         if ((s.kind == Symbol::Kind::Local || s.kind == Symbol::Kind::Parameter) && s.ownerFunction != function)
             fail("nested function cannot capture enclosing local: " + name);
         return id;

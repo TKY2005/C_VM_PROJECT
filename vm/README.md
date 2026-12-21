@@ -1,5 +1,32 @@
 # VM launch options
 
+## Program image formats and loading
+
+The new assembler defaults to TKYO objects, which are linker inputs and not
+directly executable images. The standalone linker writes structured TKY v1 by
+default, or headerless images with `--flatten`. Compiler 0.5.0 also defaults to
+structured TKY v1. For raw-copy loading, `--flatten` writes a headerless linked
+image, while `-f` preserves legacy source-order flat assembly and absolute origins.
+
+**The VM does not have a default loader for the new structured format.** Loading
+is software-defined. A format-aware loader must validate the header/directory,
+copy each stored region to its recorded runtime address, zero-fill remaining
+memory (including BSS), prepare the runtime state and enter the recorded entry
+address. Permission fields are metadata; producing an image does not itself
+install guest protection or a loader in the VM.
+
+Existing raw-file and disk-transfer paths do not become structured loaders by
+recognizing a `.tky` filename. Use an explicit flat image for a raw-copy boot path,
+or implement/use software that understands the structured header. A flattened
+image has no embedded base or entry; the environment must know both separately.
+The older VM-specific executable prelude is not the new 36-byte TKY v1 header.
+
+See the [binary specification](../linker/FORMAT.md),
+[linker output rules](../linker/PIPELINE.md#8-write-the-image), and
+[shared metadata-reader boundary](../shared/README.md).
+
+## Launch and disk creation
+
 ```text
 emu [-l] [-dc <disk-id> <size>] [program [load-address]]
 emu [-l] [--disk-create <disk-id> <size>] [program [load-address]]

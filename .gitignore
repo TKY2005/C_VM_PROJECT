@@ -2,8 +2,10 @@
 emu
 tkyc
 tkasm
+tkld
 *.exe
 *.tky
+*.tkyo
 *.asm
 !bios.asm
 !bios.tky
@@ -22,3 +24,13 @@ tkasm
 /editors/vscode/tests
 /vm/docs
 /vm/tests
+!os/*
+
+# Exclude test sources, fixtures, outputs, and binaries at every directory level.
+# Keep these after negations (including !os/*) so tests cannot be re-included.
+*[Tt][Ee][Ss][Tt]*
+[Rr][Ee][Gg][Rr][Ee][Ss][Ss][Ii][Oo][Nn]*/
+[Bb][Ee][Nn][Cc][Hh][Mm][Aa][Rr][Kk]*/
+[Ss][Pp][Ee][Cc]/
+[Ss][Pp][Ee][Cc][Ss]/
+*.[Ss][Pp][Ee][Cc].*

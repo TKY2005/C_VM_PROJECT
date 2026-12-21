@@ -117,6 +117,8 @@
     X(PSHALL, 0x65, _pshall) \
     X(POPALL, 0x66, _popall) \
     X(PCREQ, 0x67, _pcreq) \
+    X(SMODE, 0x68, _smode) \
+    X(AMODE, 0x69, _amode) \
 
 
 #define X(mnemonic, opcode, funcname) INS_##mnemonic = opcode,

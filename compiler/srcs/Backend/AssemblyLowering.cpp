@@ -599,7 +599,7 @@ struct Lowering {
         // Keep FP status changes and potentially trapping conversions in source
         // order. They are not part of the integer call-forwarding window.
         if (floatType(ins.type) || op.find("<float32>") != std::string::npos) return false;
-        if (op == "neg" || op == "bit_not" || op == "add" || op == "sub" || op == "field_addr" ||
+        if (op == "neg" || op == "bit_not" || op == "pow" || op == "sqrt" || op == "add" || op == "sub" || op == "field_addr" ||
             op == "element_addr" || op == "section_addr") return true;
         if (op.find("binary.") == 0) {
             const auto operation = op.substr(7);
@@ -650,7 +650,8 @@ struct Lowering {
         if (op == "element_addr") return ins.operands.size() == 3;
         if (op == "section_addr") return ins.operands.size() == 1;
         if (floatType(ins.type)) return op == "neg" && ins.operands.size() == 1;
-        if (op == "neg" || op == "bit_not") return ins.operands.size() == 1;
+        if (op == "neg" || op == "bit_not" || op == "sqrt") return ins.operands.size() == 1;
+        if (op == "pow") return ins.operands.size() == 2;
         if (op == "add" || op == "sub") return ins.operands.size() == 2;
         if (op.find("binary.") == 0 && ins.operands.size() == 2) {
             const auto operation = op.substr(7);
@@ -712,7 +713,7 @@ struct Lowering {
                 // Each consumer reads its first value into EAX before selecting
                 // other operands. Pointer/address and call consumers use separate
                 // selection paths and remain barriers to this local cache.
-                bool consumer = op == "store" || op == "ret" || op == "br_if" || op == "bit_not" || op == "neg" ||
+                bool consumer = op == "store" || op == "ret" || op == "br_if" || op == "bit_not" || op == "neg" || op == "pow" || op == "sqrt" ||
                     op == "add" || op == "sub" || op.find("binary.") == 0 || op.find("cast<") == 0 ||
                     op.find("compare.") == 0 || op.find("truth<") == 0 || op.find("logical_not<") == 0;
                 if (previous && consumer && !ins.operands.empty() && ins.operands[0] == previous->result &&
@@ -1309,6 +1310,12 @@ struct Lowering {
                     line("mov " + destination + ", " + (width(ins.type) == 1 ? "al" : width(ins.type) == 2 ? "ax" : "eax"));
                 }
             }
+        } else if (op == "pow" || op == "sqrt") {
+            requireWord(ins.type);
+            value(operand(0), "eax");
+            if (op == "pow") { auto source = read(operand(1)); line("pow eax, " + source); }
+            else line("sqrt eax");
+            save(ins);
         } else if (op == "neg" || op == "bit_not") {
             requireWord(ins.type);
             if (floatType(ins.type)) {
@@ -1609,7 +1616,7 @@ struct Lowering {
         for (const auto& entry : plans.at(f.name).body)
             out << (entry.label ? "." : "    ") << entry.text.render(*frame) << '\n';
         if (f.mode == FunctionMode::Freestanding) { out << '\n'; return; }
-        label(named(f.name).substr(0, named(f.name).find("_fn_")) + "_return");
+        label("TKY_F" + std::to_string(size_t(&f - c.ir.functions.data())) + "_return");
         line("; generated epilogue");
         // Keep live saved registers above SP until they have all been restored.
         // Resetting SP to BP first lets an interrupt overwrite those save slots.
@@ -1669,12 +1676,95 @@ struct Lowering {
         }
         if (cursor < global.size || !global.size) line("resb " + std::to_string(global.size - cursor));
     }
+    void emitObjectLayout() {
+        struct Policy { bool write = true, exec = false, bss = false; };
+        std::map<std::string, Policy> policies;
+        std::string selected, custom, alignment = "1";
+        auto select = [&](std::string name, const std::vector<std::string>& attributes = std::vector<std::string>{}) {
+            if (name.empty() || name.front() != '.') name = "." + name;
+            if (selected == name && attributes.empty()) return;
+            if (!policies.count(name)) {
+                Policy policy;
+                if (name == ".code" || name.find(".code.") == 0) { policy.write = false; policy.exec = true; }
+                if (name == ".rodata" || name.find(".rodata.") == 0) policy.write = false;
+                if (name == ".bss" || name.find(".bss.") == 0) policy.bss = true;
+                policies[name] = policy;
+            }
+            auto& policy = policies.at(name);
+            std::string directive = "section " + name;
+            for (const auto& attribute : attributes) {
+                directive += ", " + attribute;
+                if (attribute == "write") policy.write = true;
+                else if (attribute == "readonly") policy.write = false;
+                else if (attribute == "exec") policy.exec = true;
+                else if (attribute == "noexec") policy.exec = false;
+                else if (attribute == "bss") policy.bss = true;
+            }
+            line(directive); selected = name;
+        };
+        auto align = [&]() { if (alignment != "1") line("align " + alignment); };
+        auto emitGlobal = [&](const IRGlobal& global, const std::string& overrideSection) {
+            const bool zero = std::all_of(global.data.begin(), global.data.end(), [](const IRData& item) { return item.value == "0"; });
+            select(!overrideSection.empty() ? overrideSection : !global.writable ? ".rodata" :
+                (global.data.empty() || (global.uninitialized && zero)) ? ".bss" : ".data");
+            const auto& policy = policies.at(selected);
+            if (global.writable && !policy.write) fail("mutable object cannot be placed in a readonly section");
+            if (policy.bss && (!zero || (!global.uninitialized && !global.data.empty())))
+                fail("initialized object cannot be placed in a bss section");
+            align(); label(named(global.name));
+            if (policy.bss) line("resb " + std::to_string(global.size));
+            else emitData(global);
+        };
+        size_t globalAssembly = 0;
+        for (const auto& event : c.ir.layout) {
+            location = event.location;
+            try {
+                if (event.kind == "section") { custom = event.symbol; select(custom, event.attributes); }
+                else if (event.kind == "section_default") { custom.clear(); }
+                else if (event.kind == "align" || event.kind == "align_expr") alignment = expression(event);
+                else if (event.kind == "address" || event.kind == "address_expr") {
+                    select(custom.empty() ? ".code" : custom);
+                    line("org " + expression(event));
+                } else if (event.kind == "asm") {
+                    select(custom.empty() ? ".code" : custom);
+                    if (!policies.at(selected).exec) fail("global assembly requires an executable section");
+                    inlineAssembly(event.assembly, "TKY_A" + std::to_string(globalAssembly++) + "_", false);
+                } else if (event.kind == "symbol") {
+                    if (!emitted.insert(event.symbol).second) fail("duplicate layout symbol");
+                    bool found = false;
+                    for (const auto& f : c.ir.functions) if (f.name == event.symbol) {
+                        select(custom.empty() ? ".code" : custom);
+                        if (!policies.at(selected).exec) fail("function requires an executable section");
+                        align(); emitFunction(f); found = true; break;
+                    }
+                    if (!found) for (const auto& global : c.ir.globals) if (global.name == event.symbol) {
+                        emitGlobal(global, custom); found = true; break;
+                    }
+                    if (!found) fail("layout references an unknown definition");
+                } else fail("unsupported object layout event: " + event.kind);
+            } catch (const std::runtime_error& error) { c.errors.add(location, "assembly", error.what()); }
+        }
+        for (const auto& f : c.ir.functions) if (!emitted.count(f.name)) {
+            location = f.location; select(".code"); align(); emitFunction(f);
+        }
+        for (const auto& global : c.ir.globals) if (!global.external && !emitted.count(global.name))
+            emitGlobal(global, global.section);
+        if (!c.ir.strings.empty()) select(".rodata");
+        for (size_t i = 0; i < c.ir.strings.size(); ++i) {
+            label(named("@.str" + std::to_string(i)));
+            for (unsigned char byte : c.ir.strings[i]) line("defb " + std::to_string(byte));
+            line("defb 0");
+        }
+    }
     void run() {
         for (size_t i = 0; i < c.ir.strings.size(); ++i) names["@.str" + std::to_string(i)] = "TKY_C" + std::to_string(i);
         for (size_t i = 1; i < c.symbols.size(); ++i) {
             const auto& s = c.symbols[i];
-            if (s.kind == Symbol::Kind::Data) names[s.irName] = "TKY_G" + std::to_string(i) + "_" + safeName(s.name);
-            if (s.kind == Symbol::Kind::Section) names[s.irName] = "TKY_S" + std::to_string(i);
+            if (s.kind == Symbol::Kind::Data) names[s.irName] = c.objectOutput && !s.privateLinkage ? "TKY_G_" + safeName(s.name) : s.storage == StorageClass::Extern ? s.name :
+                "TKY_G" + std::to_string(i) + "_" + safeName(s.name);
+            if (c.objectOutput && s.kind == Symbol::Kind::Function && !s.privateLinkage) names[s.irName] = "TKY_FN_" + safeName(s.name);
+            if (s.kind == Symbol::Kind::Section) names[s.irName] = c.objectOutput ?
+                (s.name.front() == '.' ? s.name.substr(1) : s.name) : "TKY_S" + std::to_string(i);
         }
         for (size_t i = 0; i < c.ir.globals.size(); ++i) {
             const auto& g = c.ir.globals[i];
@@ -1683,9 +1773,23 @@ struct Lowering {
         for (size_t i = 0; i < c.ir.functions.size(); ++i) {
             auto name = c.ir.functions[i].name;
             auto display = name.substr(1, name.find('.') == std::string::npos ? std::string::npos : name.find('.') - 1);
-            names[name] = "TKY_F" + std::to_string(i) + "_fn_" + safeName(display);
+            if (!names.count(name)) names[name] = "TKY_F" + std::to_string(i) + "_fn_" + safeName(display);
         }
-        out << "; TKYC flat assembly translation; no entry point or startup code.\n";
+        for (auto& symbol : c.symbols) if (names.count(symbol.irName)) symbol.assemblyName = names.at(symbol.irName);
+        out << (c.objectOutput ? "; TKYC relocatable assembly translation; TKYO v2.0.\n" : "; TKYC flat assembly translation; no entry point or startup code.\n");
+        if (c.objectOutput) {
+            for (size_t i = 1; i < c.symbols.size(); ++i) {
+                const auto& symbol = c.symbols[i];
+                auto* function = dynamic_cast<Function*>(symbol.declaration);
+                const bool external = symbol.kind == Symbol::Kind::Data ? symbol.storage == StorageClass::Extern : function && !function->body;
+                if (symbol.kind != Symbol::Kind::Data && symbol.kind != Symbol::Kind::Function) continue;
+                if (external && symbol.privateLinkage) continue; // Unused private prototypes need no import.
+                if (external) line("extern " + named(symbol.irName));
+                else if (!symbol.privateLinkage) line("global " + named(symbol.irName));
+            }
+            for (const auto& function : c.ir.functions) if (function.entry) line("entry " + named(function.name));
+        }
+        for (const auto& g : c.ir.globals) if (g.external) out << "; extern " << named(g.name) << '\n';
         // File IDs are deterministic in the order source-bearing IR is encountered.
         for (const auto& f : c.ir.functions) for (const auto& b : f.blocks) for (const auto& ins : b.instructions)
             if (!ins.location.sourceFile.empty() && ins.location.row) files.emplace(ins.location.sourceFile, files.size());
@@ -1709,6 +1813,7 @@ struct Lowering {
         }
         frame = nullptr;
         if (!FrameLayoutPass{}.run(c, options)) return;
+        if (c.objectOutput) { emitObjectLayout(); return; }
         std::string alignment = "1";
         size_t globalAssembly = 0;
         auto align = [&]() {
@@ -1719,6 +1824,7 @@ struct Lowering {
             try {
                 if (event.kind == "address" || event.kind == "address_expr") line("org " + expression(event));
                 else if (event.kind == "align" || event.kind == "align_expr") { alignment = expression(event); align(); }
+                else if (event.kind == "section_default") { line("section TKY_DEFAULT"); }
                 else if (event.kind == "section") {
                     auto id = c.lookup(0, event.symbol);
                     if (!id) fail("unknown layout section");
@@ -1745,7 +1851,7 @@ struct Lowering {
             try { align(); emitFunction(f); }
             catch (const std::runtime_error& error) { c.errors.add(location, "assembly", error.what()); }
         }
-        for (const auto& g : c.ir.globals) if (!emitted.count(g.name)) {
+        for (const auto& g : c.ir.globals) if (!g.external && !emitted.count(g.name)) {
             label(named(g.name)); emitData(g);
         }
         for (size_t i = 0; i < c.ir.strings.size(); ++i) {
