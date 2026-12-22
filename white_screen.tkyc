@@ -15,6 +15,7 @@ void main() {
 		mov w, ax
 		mov h, bx
 	}
+
 	uint32 l = w * h;
 	fill_screen(l);
 }

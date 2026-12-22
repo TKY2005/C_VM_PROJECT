@@ -761,33 +761,61 @@ void sinkUpdates(IRFunction& f) {
         }
     }
 }
-// Rotate a simple two-block natural loop. The original header is the zero-trip
-// guard; its phis move to the body, and an integer-only test is cloned at the
-// latch. Loads, FP status, assembly and externally visible live-outs forbid it.
+// Keep a zero-trip guard and move the test onto the single latch. A value
+// leaving the loop is the initial value on the guard edge and the updated
+// value on the latch edge, not the phi at the start of the final iteration.
 void rotateLoops(IRFunction& f, size_t& next) {
     IRControlFlow cfg(f);
+    size_t instructions = 0;
+    for (const auto& b : f.blocks) instructions += b.instructions.size();
+    const bool large = instructions > 256 || f.blocks.size() > 64;
     for (size_t h = 1; h < f.blocks.size(); ++h) {
         const auto original = f.blocks[h];
         const auto& term = original.instructions.back();
         if (term.opcode != "br_if" || cfg.predecessors[h].size() != 2) continue;
         auto body = cfg.indices.at(term.operands[1]), exit = cfg.indices.at(term.operands[2]);
         if (body == h || exit == h || body == exit || cfg.predecessors[body] != std::set<size_t>{h} ||
-            cfg.successors[body] != std::set<size_t>{h} || f.blocks[body].instructions.front().opcode == "phi") continue;
-        std::vector<size_t> outside;
-        for (auto p : cfg.predecessors[h]) if (p != body) outside.push_back(p);
-        if (outside.size() != 1 || !cfg.dominators[body].count(h)) continue;
-        Names defined;
+            f.blocks[body].instructions.front().opcode == "phi") continue;
+        std::vector<size_t> back;
+        for (auto p : cfg.predecessors[h]) if (cfg.dominators[p].count(h)) back.push_back(p);
+        if (back.size() != 1 || back[0] == h || !cfg.dominators[back[0]].count(body) ||
+            f.blocks[back[0]].instructions.back().opcode != "br") continue;
+        auto tail = back[0];
+        std::set<size_t> loop {h, tail};
+        std::vector<size_t> work {tail};
+        while (!work.empty()) {
+            auto b = work.back(); work.pop_back();
+            for (auto p : cfg.predecessors[b]) if (loop.insert(p).second) work.push_back(p);
+        }
+        if (loop.count(exit)) continue;
+        Names defined, carried, liveOut;
         bool safe = true;
+        for (auto b : loop) if (b != h)
+            for (auto s : cfg.successors[b]) if (!loop.count(s)) safe = false;
         for (size_t k = 0; k + 1 < original.instructions.size(); ++k) {
             const auto& i = original.instructions[k];
             if (!irPure(i) || (i.opcode != "phi" && i.opcode.find("compare.") != 0 &&
                 i.opcode.find("truth<") != 0 && i.opcode.find("logical_not<") != 0)) safe = false;
             defined.insert(i.result);
+            if (i.opcode == "phi") carried.insert(i.result);
         }
-        for (size_t b = 0; b < f.blocks.size(); ++b) if (b != h && b != body)
-            for (const auto& i : f.blocks[b].instructions) for (const auto& v : irValueUses(i)) if (defined.count(v)) safe = false;
-        for (const auto& i : original.instructions) if (i.opcode != "phi" && !i.result.empty())
-            for (const auto& use : f.blocks[body].instructions) for (const auto& v : irValueUses(use)) if (v == i.result) safe = false;
+        for (size_t b = 0; b < f.blocks.size(); ++b) if (b != h)
+            for (const auto& i : f.blocks[b].instructions) for (const auto& v : irValueUses(i)) if (defined.count(v)) {
+                if (!carried.count(v)) safe = false;
+                else if (!loop.count(b) && !(b == exit && i.opcode == "phi")) liveOut.insert(v);
+            }
+        if (!liveOut.empty() && cfg.predecessors[exit] != std::set<size_t>{h}) continue;
+        // Large functions use a single greedy allocation. Avoid introducing
+        // new merge values there or expanding nontrivial control flow.
+        if ((large && (!liveOut.empty() || loop.size() > 2)) || liveOut.size() > 2) continue;
+        for (const auto& i : f.blocks[exit].instructions) if (i.opcode == "phi")
+            for (const auto& input : i.operands) {
+                auto [v, pred] = irPhiInput(input);
+                if (pred != original.label && defined.count(v)) safe = false;
+            }
+        // Do not clone a comparison used to compute a loop-carried value.
+        for (const auto& i : original.instructions) if (i.opcode == "phi")
+            for (const auto& v : irValueUses(i)) if (defined.count(v) && !carried.count(v)) safe = false;
         if (!safe) continue;
         Replacements initial, following;
         std::vector<IRInstruction> phis, guard, latch;
@@ -795,34 +823,291 @@ void rotateLoops(IRFunction& f, size_t& next) {
             auto phi = i;
             for (auto& input : phi.operands) {
                 auto [v, pred] = irPhiInput(input);
-                if (cfg.indices.at(pred) == body) following[i.result] = v;
+                if (cfg.indices.at(pred) == tail) following[i.result] = v;
                 else { initial[i.result] = v; input = "[" + v + ", " + original.label + "]"; }
             }
             phis.push_back(std::move(phi));
         }
         for (const auto& i : original.instructions) if (i.opcode != "phi") {
             auto first = i, again = i;
-            rewrite(first, initial); rewrite(again, following);
+            // Phi assignments are simultaneous (e.g. swapping two values).
+            auto translate = [](IRInstruction& test, const Replacements& values) {
+                for (size_t n = 0; n < (test.opcode == "br_if" ? 1 : test.operands.size()); ++n) {
+                    auto& v = test.operands[n];
+                    if (values.count(v)) v = values.at(v);
+                }
+            };
+            translate(first, initial); translate(again, following);
             if (!i.result.empty()) {
                 first.result = "%opt" + std::to_string(next++); initial[i.result] = first.result;
                 again.result = "%opt" + std::to_string(next++); following[i.result] = again.result;
             }
             guard.push_back(std::move(first)); latch.push_back(std::move(again));
         }
-        // A direct header exit and a latch exit now both reach the old exit.
-        // Existing exit phis have no header-defined operands (checked above).
+        const auto& tailLabel = f.blocks[tail].label;
+        Replacements outside;
+        std::vector<IRInstruction> results;
+        for (const auto& phi : phis) if (liveOut.count(phi.result)) {
+            auto name = "%opt" + std::to_string(next++);
+            outside[phi.result] = name;
+            results.push_back({name, "phi", phi.type, {"[" + initial.at(phi.result) + ", " + original.label + "]",
+                "[" + following.at(phi.result) + ", " + tailLabel + "]"}, phi.location});
+        }
+        if (!outside.empty()) for (size_t b = 0; b < f.blocks.size(); ++b) if (!loop.count(b))
+            for (auto& i : f.blocks[b].instructions) if (b != exit || i.opcode != "phi") rewrite(i, outside);
         for (auto& i : f.blocks[exit].instructions) if (i.opcode == "phi") {
-            auto inputs = i.operands;
-            for (const auto& input : inputs) {
-                auto [v, pred] = irPhiInput(input);
-                if (pred == original.label) i.operands.push_back("[" + v + ", " + f.blocks[body].label + "]");
+            for (size_t k = 0; k < i.operands.size(); ++k) {
+                auto [v, pred] = irPhiInput(i.operands[k]);
+                if (pred != original.label) continue;
+                i.operands[k] = "[" + (initial.count(v) ? initial.at(v) : v) + ", " + pred + "]";
+                i.operands.push_back("[" + (following.count(v) ? following.at(v) : v) + ", " + tailLabel + "]");
+                break;
             }
         }
+        auto& out = f.blocks[exit].instructions;
+        out.insert(out.begin(), results.begin(), results.end());
         auto& instructions = f.blocks[body].instructions;
-        instructions.pop_back(); instructions.insert(instructions.begin(), phis.begin(), phis.end());
-        instructions.insert(instructions.end(), latch.begin(), latch.end());
+        instructions.insert(instructions.begin(), phis.begin(), phis.end());
+        auto& end = f.blocks[tail].instructions;
+        end.pop_back(); end.insert(end.end(), latch.begin(), latch.end());
         f.blocks[h].instructions = std::move(guard);
         cfg = IRControlFlow(f);
+    }
+}
+// A finite self-loop with a unit induction and an affine reduction needs
+// only one multiply and one add. All arithmetic below is modulo 2^32.
+void foldAffineSums(IRFunction& f, size_t& next) {
+    if (f.mode != FunctionMode::Normal) return;
+    for (auto& b : f.blocks) {
+        const auto& code = b.instructions;
+        const auto& branch = code.back();
+        if (code.size() < 7 || code.size() > 20 || branch.opcode != "br_if" ||
+            branch.operands[1] != b.label || branch.operands[2] == b.label ||
+            code[0].opcode != "phi" || code[1].opcode != "phi") continue;
+        const auto& truth = code[code.size()-2];
+        const auto& cmp = code[code.size()-3];
+        if (truth.opcode != "truth<int32>" || truth.result != branch.operands[0] ||
+            truth.operands[0] != cmp.result || (cmp.opcode != "compare.<<int32>" && cmp.opcode != "compare.<<uint32>")) continue;
+        auto bound = number(cmp.operands[1]);
+        if (!bound || !*bound || (typed(cmp.opcode) == "int32" && *bound > INT32_MAX)) continue;
+        auto incoming = [&](const IRInstruction& phi, bool back) -> std::string {
+            for (const auto& input : phi.operands) {
+                auto [v, p] = irPhiInput(input);
+                if ((p == b.label) == back) return v;
+            }
+            return {};
+        };
+        const auto& iv = code[incoming(code[0], true) == cmp.operands[0] ? 0 : 1];
+        const auto& sum = code[&iv == &code[0] ? 1 : 0];
+        auto result = incoming(sum, true);
+        auto start = number(incoming(sum, false));
+        if (!start || iv.type != sum.type || iv.type.kind != Type::Kind::Value || iv.type.name != typed(cmp.opcode) ||
+            iv.operands.size() != 2 || sum.operands.size() != 2 || incoming(iv, false) != "0" ||
+            incoming(iv, true) != cmp.operands[0] || result.empty()) continue;
+        Names local;
+        for (const auto& i : code) if (!i.result.empty()) local.insert(i.result);
+        bool safe = true;
+        for (const auto& other : f.blocks) if (&other != &b) for (const auto& i : other.instructions)
+            for (const auto& v : irValueUses(i)) if (local.count(v) && v != result) safe = false;
+        // Recognize sum' = sum + a*i + b*x + c for one invariant x.
+        struct Form { uint32_t sum, index, invariant, constant; };
+        std::map<std::string, Form> forms {{iv.result, {0,1,0,0}}, {sum.result, {1,0,0,0}}};
+        std::string invariant;
+        auto get = [&](const std::string& v) -> Form {
+            if (forms.count(v)) return forms.at(v);
+            if (auto n = number(v)) return {0,0,0,*n};
+            if (local.count(v) || v.empty() || v[0] != '%' || (!invariant.empty() && invariant != v)) safe = false;
+            invariant = v;
+            return {0,0,1,0};
+        };
+        bool scaled = false;
+        for (size_t k = 2; safe && k + 3 < code.size(); ++k) {
+            const auto& i = code[k];
+            if (i.type != sum.type || i.operands.size() != 2 || i.result.empty()) { safe = false; break; }
+            auto a = get(i.operands[0]), d = get(i.operands[1]);
+            uint32_t sign = 1;
+            if (i.opcode == "binary.*" && number(i.operands[1])) {
+                scaled = true;
+                sign = d.constant; d = a; a = {};
+            } else if (i.opcode == "sub" || i.opcode == "binary.-") sign = UINT32_MAX;
+            else if (i.opcode != "add" && i.opcode != "binary.+") { safe = false; break; }
+            forms[i.result] = {a.sum + sign*d.sum, a.index + sign*d.index,
+                               a.invariant + sign*d.invariant, a.constant + sign*d.constant};
+        }
+        if (!safe || !scaled || !forms.count(result) || !forms.count(cmp.operands[0])) continue;
+        auto step = forms.at(cmp.operands[0]), total = forms.at(result);
+        if (step.sum || step.invariant || step.index != 1 || step.constant != 1 || total.sum != 1 ||
+            !local.count(result) || result == sum.result || result == iv.result) continue;
+        uint32_t n = *bound;
+        uint32_t triangle = uint32_t(uint64_t(n) * (n - 1) / 2);
+        uint32_t bias = *start + total.constant*n + total.index*triangle;
+        std::vector<IRInstruction> replacement;
+        std::string product = "0";
+        if (total.invariant) {
+            product = "%opt" + std::to_string(next++);
+            replacement.push_back({product, "binary.*", sum.type, {invariant, std::to_string(total.invariant*n)}, sum.location});
+        }
+        replacement.push_back({result, "binary.+", sum.type, {product, std::to_string(bias)}, sum.location});
+        Type none; none.name = "void";
+        replacement.push_back({"", "br", none, {branch.operands[2]}, branch.location});
+        b.instructions = std::move(replacement);
+    }
+}
+
+// Recreate inexpensive array address expressions next to their memory uses.
+// This happens before liveness, so the actual index and base are kept alive
+// across intervening definitions and calls. Never clone the load itself.
+void rematerializeIndices(IRFunction& f, size_t& next) {
+    if (f.mode != FunctionMode::Normal) return;
+    std::map<std::string, IRInstruction> recipes, offsets;
+    std::map<std::string, size_t> uses, accesses;
+    for (const auto& b : f.blocks) for (const auto& i : b.instructions) {
+        if (i.opcode == "element_addr" && i.operands[0][0] == '@' &&
+            (i.operands[2] == "1" || i.operands[2] == "2" || i.operands[2] == "4"))
+            recipes[i.result] = i;
+        if ((i.opcode == "binary.+" || i.opcode == "binary.-" || i.opcode == "add" || i.opcode == "sub") &&
+            i.type.kind == Type::Kind::Value && (i.type.name == "int32" || i.type.name == "uint32") &&
+            number(i.operands[1])) offsets[i.result] = i;
+        for (const auto& v : irValueUses(i)) ++uses[v];
+        if ((i.opcode == "load" || i.opcode == "store") && wordType(i.type)) ++accesses[i.operands.back()];
+    }
+    if (recipes.empty()) return;
+    bool changed = false;
+    for (auto& b : f.blocks) {
+        std::vector<IRInstruction> out;
+        for (auto& i : b.instructions) {
+            if (i.opcode == "load" || i.opcode == "store") {
+                auto& pointer = i.operands.back();
+                if (recipes.count(pointer) && uses[pointer] == accesses[pointer] &&
+                    (uses[pointer] > 1 || out.empty() || out.back().result != pointer)) {
+                    auto addr = recipes.at(pointer);
+                    auto& index = addr.operands[1];
+                    if (offsets.count(index) && uses[index] == 1) {
+                        auto adjusted = offsets.at(index);
+                        index = adjusted.result = "%opt" + std::to_string(next++);
+                        out.push_back(std::move(adjusted));
+                    }
+                    pointer = addr.result = "%opt" + std::to_string(next++);
+                    out.push_back(std::move(addr));
+                    changed = true;
+                }
+            }
+            out.push_back(std::move(i));
+        }
+        b.instructions = std::move(out);
+    }
+    if (changed) eliminateDead(f);
+}
+
+// Inline small pure two-return diamonds at hot direct calls. Split the caller
+// at the call and keep its SSA result as the join phi. No argument evaluation
+// moves into a conditional arm. Keep the original callable definition.
+void inlineDiamonds(IRModule& module, size_t& next) {
+    std::map<std::string, IRFunction> candidates;
+    for (const auto& g : module.functions) {
+        if (g.mode != FunctionMode::Normal || g.blocks.size() != 3 || !integerType(g.returnType) ||
+            g.parameters.size() != 1 || !integerType(g.parameters.front().second)) continue;
+        const auto& test = g.blocks.front().instructions.back();
+        if (test.opcode != "br_if" || test.operands[1] == test.operands[2] ||
+            Names{test.operands[1], test.operands[2]} != Names{g.blocks[1].label, g.blocks[2].label}) continue;
+        bool valid = true;
+        size_t bytes = 6;
+        for (const auto& b : g.blocks) {
+            if (&b != &g.blocks.front() && b.instructions.back().opcode != "ret") valid = false;
+            for (const auto& i : b.instructions) {
+                if (i.opcode == "ret" || i.opcode == "br_if") continue;
+                if (!irPure(i) || i.opcode == "phi" || !integerType(i.type)) valid = false;
+                bytes += 7;
+            }
+        }
+        if (valid && bytes <= 34) candidates.emplace(g.name, g);
+    }
+    if (candidates.empty()) return;
+    for (auto& f : module.functions) {
+        if (f.mode != FunctionMode::Normal || f.blocks.size() > 60) continue;
+        IRControlFlow cfg(f);
+        size_t budget = 4;
+        for (size_t bi = f.blocks.size(); bi-- > 0 && budget;) {
+            auto& block = f.blocks[bi];
+            bool hot = false;
+            for (auto s : cfg.successors[bi]) if (cfg.dominators[bi].count(s)) hot = true;
+            if (!hot) continue;
+            for (size_t k = 0; k < block.instructions.size(); ++k) {
+                auto call = block.instructions[k];
+                if (call.opcode != "call" || call.result.empty() || call.callArguments.size() != 1 ||
+                    !candidates.count(call.operands[0]) || call.operands[0] == f.name) continue;
+                const auto& g = candidates.at(call.operands[0]);
+                if (g.returnType != call.type || g.parameters[0].second != call.callArguments[0].type) continue;
+                auto fresh = [&]() { return "opt_inline_" + std::to_string(next++); };
+                IRBlock yes{fresh(), {}, true}, no{fresh(), {}, true}, join{fresh(), {}, true};
+                // Simultaneous substitution: callee and caller may both use %arg0 or %v1.
+                Replacements names {{g.parameters[0].first, call.callArguments[0].value}};
+                auto rename = [&](std::string v) { return names.count(v) ? names.at(v) : v; };
+                auto clone = [&](const IRBlock& from, IRBlock& to) {
+                    for (auto i : from.instructions) {
+                        if (terminator(i.opcode)) break;
+                        for (auto& arg : i.operands) arg = rename(arg);
+                        auto result = "%opt" + std::to_string(next++);
+                        names[i.result] = result; i.result = result;
+                        to.instructions.push_back(std::move(i));
+                    }
+                };
+                for (auto& b : f.blocks) for (auto& i : b.instructions) if (i.opcode == "phi")
+                    for (auto& input : i.operands) {
+                        auto [v, pred] = irPhiInput(input);
+                        if (pred == block.label) input = "[" + v + ", " + join.label + "]";
+                    }
+                join.instructions.assign(block.instructions.begin() + k + 1, block.instructions.end());
+                block.instructions.resize(k);
+                clone(g.blocks[0], block);
+                auto test = g.blocks[0].instructions.back();
+                auto t = test.operands[1] == g.blocks[1].label ? 1u : 2u;
+                test.operands = {rename(test.operands[0]), yes.label, no.label};
+                block.instructions.push_back(test);
+                IRInstruction phi{call.result, "phi", call.type, {}, call.location};
+                // A zero return is an identity for these reductions. Move the
+                // sole use into the nonzero arm, leaving a copy on the other.
+                const auto use = join.instructions.front();
+                bool reduce = (use.opcode == "binary.+" || use.opcode == "binary.-" ||
+                    use.opcode == "binary.|" || use.opcode == "binary.^") &&
+                    use.type == call.type && use.operands[1] == call.result &&
+                    (g.blocks[1].instructions.back().operands[0] == "0" ||
+                     g.blocks[2].instructions.back().operands[0] == "0");
+                if (reduce) {
+                    size_t count = 0;
+                    auto countUses = [&](const IRBlock& b) {
+                        for (const auto& i : b.instructions) for (const auto& v : irValueUses(i))
+                            if (v == call.result) ++count;
+                    };
+                    for (const auto& b : f.blocks) countUses(b);
+                    countUses(join);
+                    reduce = count == 1;
+                }
+                if (reduce) {
+                    phi.result = use.result;
+                    join.instructions.erase(join.instructions.begin());
+                }
+                auto arm = [&](const IRBlock& from, IRBlock& to) {
+                    clone(from, to);
+                    auto value = rename(from.instructions.back().operands[0]);
+                    if (reduce && value == "0") value = use.operands[0];
+                    else if (reduce) {
+                        auto op = use;
+                        op.operands[1] = value;
+                        value = op.result = "%opt" + std::to_string(next++);
+                        to.instructions.push_back(std::move(op));
+                    }
+                    phi.operands.push_back("[" + value + ", " + to.label + "]");
+                    Type none; none.name = "void";
+                    to.instructions.push_back({"", "br", none, {join.label}, call.location});
+                };
+                arm(g.blocks[t], yes); arm(g.blocks[3-t], no);
+                join.instructions.insert(join.instructions.begin(), std::move(phi));
+                f.blocks.insert(f.blocks.begin() + bi + 1, {yes, no, join});
+                --budget;
+                break;
+            }
+        }
     }
 }
 void loopPreheaders(IRFunction& f, size_t& next) {
@@ -1429,6 +1714,13 @@ bool OptimizationPass::run(CompilerContext& c) const {
                 changed = eliminateDead(f) || changed;
                 if (!changed) break;
             }
+        }
+        inlineDiamonds(c.ir, next);
+        for (auto& f : c.ir.functions) {
+            foldAffineSums(f, next);
+            for (unsigned round = 0; round < 8; ++round)
+                if (!simplify(f) && !eliminateDead(f)) break;
+            rematerializeIndices(f, next);
         }
     } catch (const std::exception& e) { c.errors.add({}, "optimization", e.what()); return false; }
     return verify(c);

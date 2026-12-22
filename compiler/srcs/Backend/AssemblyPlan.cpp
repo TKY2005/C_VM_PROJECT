@@ -46,20 +46,22 @@ std::set<std::string> AssemblyText::frameReferences() const {
     return names;
 }
 size_t AssemblyText::encodedSizeEstimate() const {
+    return encodedCostEstimate().first;
+}
+std::pair<size_t, size_t> AssemblyText::encodedCostEstimate() const {
     std::string text;
     for (const auto& f : fragments) text += f.kind == Fragment::Kind::Literal ? f.text : f.kind == Fragment::Kind::Address ? "bp + 4" : "4";
     auto space = text.find(' ');
     auto op = text.substr(0, space);
-    if (op.empty() || op[0] == ';') return 0;
-    if (op == "defb") return 1;
-    if (space == std::string::npos) return 1;
+    if (op.empty() || op[0] == ';') return {0, 0};
+    if (op == "defb" || space == std::string::npos) return {1, 1};
     static const std::set<std::string> regs {"eax","ebx","ecx","edx","eex","efx","si","di","bp","sp",
         "ax","bx","cx","dx","ex","fx","al","bl","cl","dl","el","fl","ah","bh","ch","dh","eh","fh"};
     auto trim = [](std::string s) { auto first = s.find_first_not_of(' '); return first == std::string::npos ? std::string{} : s.substr(first, s.find_last_not_of(' ') - first + 1); };
     auto operands = text.substr(space + 1); auto comma = operands.find(',');
     std::vector<std::string> parts {trim(operands.substr(0, comma))};
     if (comma != std::string::npos) parts.push_back(trim(operands.substr(comma + 1)));
-    size_t bytes = 2; bool regOperand = false;
+    size_t bytes = 2, extraSteps = 0; bool regOperand = false;
     for (const auto& part : parts) {
         auto open = part.find('[');
         if (open != std::string::npos) {
@@ -73,7 +75,7 @@ size_t AssemblyText::encodedSizeEstimate() const {
                 if (!regs.count(address.substr(start, k - start)) && !scale) displacement = true;
                 scale = false;
             }
-            if (displacement) bytes += 4;
+            if (displacement) { bytes += 4; ++extraSteps; }
         } else if (regs.count(part)) regOperand = true;
         else {
             // Symbols always occupy a word; numeric immediates use the
@@ -84,10 +86,11 @@ size_t AssemblyText::encodedSizeEstimate() const {
                 if (dest.find("byte[") == 0 || (regs.count(dest) && dest.size() == 2 && (dest.back() == 'l' || dest.back() == 'h'))) width = 1;
                 else if (dest.find("word[") == 0 || (regs.count(dest) && dest.size() == 2 && dest != "si" && dest != "di" && dest != "bp" && dest != "sp")) width = 2;
             }
-            bytes += width;
+            bytes += width; ++extraSteps;
         }
     }
-    return bytes + (regOperand ? 1 : 0);
+    bytes += regOperand ? 1 : 0;
+    return {bytes, bytes + extraSteps};
 }
 
 const std::array<std::string, 8> ScratchRegisters::order {"eax", "ebx", "ecx", "edx", "eex", "efx", "si", "di"};
@@ -113,8 +116,9 @@ std::string ScratchRegisters::acquire(ScratchClass kind) {
         if (busy[i] || (kind == ScratchClass::Index && i >= 6) || (kind == ScratchClass::Base && i < 6)) continue;
         write(order[i]); return order[i];
     }
-    throw std::runtime_error("instruction selection exhausted compatible scratch registers");
+    throw ScratchExhausted{};
 }
+bool ScratchRegisters::available(const std::string& alias) const { return !busy[registerIndex(alias)]; }
 void ScratchRegisters::write(const std::string& alias) {
     auto index = registerIndex(alias); busy[index] = true; writes.insert(order[index]);
 }

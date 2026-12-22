@@ -26,7 +26,7 @@ available in the [TKYC extension](../editors/vscode/README.md), backed by the
 
 TKYC translates source to typed TKY IR and lowers integer, pointer and float32
 operations, control flow, structs, arrays and strings to structured TKY executables.
-Compiler 0.8.0 compiles independent translation units into TKYO v2.0 objects and
+Compiler 0.8.3 compiles independent translation units into TKYO v2.0 objects and
 embeds both assembler and linker. `-c` writes one sibling object; `__entry` selects
 a freestanding entry function. No startup or stack initialization is generated.
 See [objects, linking, sections and entry points](docs/linking.md) for the driver contract. The agreed calling convention and implemented storage map are documented
@@ -90,7 +90,7 @@ beside the first source with a `.tky` extension when `-o` is omitted. Output nam
 use any extension. `-S` and `--emit-asm` still emit assembly text on stdout or
 to `-o output.asm`. `--emit-ir` selects IR.
 
-`-v` and `--version` print `TKYC compiler 0.8.0` and exit successfully without
+`-v` and `--version` print `TKYC compiler 0.8.3` and exit successfully without
 reading a source file or writing output. The version has one definition in
 [Version.hpp](headers/Version.hpp).
 `--check` produces no output on success.
@@ -162,6 +162,11 @@ unoptimized mappings. Constant expressions also support both operators.
 Compilation defaults to `-O1`; `-O0` selects the previous baseline and `-O` aliases
 `-O1`. See [optimizations](docs/optimizations.md) for passes, correctness boundaries,
 API selection, regression tests and reproducible size/performance comparisons.
+
+The [ISA-aware -O1 results](reports/o1-implementation/README.md) compare the
+generated images with the preceding compiler. Eligible loops use bottom tests,
+ECX counters, invariant register operands and scaled addressing. Pure, fixed-trip
+scaled sums can become straight-line arithmetic. None requires a VM or ABI change.
 
 Function attributes [`__interrupt` and `__freestanding`](docs/function-attributes.md)
 are extended by [`__entry`](docs/linking.md#entry-functions), which implies freestanding

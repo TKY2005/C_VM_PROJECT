@@ -305,6 +305,20 @@ test_optimizations: compiler_dirs $(COMP_TEST_OBJECTS)
 
 test_compiler: test_optimizations
 
+.PHONY: test_o1_native
+test_o1_native: compiler_dirs $(COMP_TEST_OBJECTS)
+	$(CCCOMP) $(COMP_TEST_FLAGS) compiler/validation/native_optimizations.cpp $(COMP_TEST_OBJECTS) -o $(exec_path_d)/o1_native_checks$(comp_ext)
+	$(exec_path_d)/o1_native_checks$(comp_ext)
+
+test_compiler: test_o1_native
+
+.PHONY: test_o1_control
+test_o1_control: compiler_dirs $(COMP_TEST_OBJECTS)
+	$(CCCOMP) $(COMP_TEST_FLAGS) compiler/validation/control_optimizations.cpp $(COMP_TEST_OBJECTS) -o $(exec_path_d)/o1_control_checks$(comp_ext)
+	$(exec_path_d)/o1_control_checks$(comp_ext)
+
+test_compiler: test_o1_control
+
 # Requires Python 3 on PATH. No window, BIOS boot, or timer thread is started.
 PYTHON ?= python
 target_backend_fixtures = $(exec_path_d)/backend_fixtures$(comp_ext)

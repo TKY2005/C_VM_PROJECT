@@ -25,6 +25,9 @@ tkld
 /vm/docs
 /vm/tests
 !os/*
+/compiler/validations
+/compiler/validation
+/compiler/reports
 
 # Exclude test sources, fixtures, outputs, and binaries at every directory level.
 # Keep these after negations (including !os/*) so tests cannot be re-included.

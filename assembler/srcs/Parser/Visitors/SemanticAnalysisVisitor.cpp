@@ -70,7 +70,6 @@ int expectedOperandCount(uint8_t opcode)
         case INS_JGE:
         case INS_JB:
         case INS_NOT:
-        case INS_NOR:
         case INS_LOOP:
         case INS_INT:
         case INS_OUTC:
@@ -110,6 +109,7 @@ int expectedOperandCount(uint8_t opcode)
         case INS_INP:
         case INS_AND:
         case INS_OR:
+        case INS_NOR:
         case INS_XOR:
         case INS_NAND:
         case INS_CMP:

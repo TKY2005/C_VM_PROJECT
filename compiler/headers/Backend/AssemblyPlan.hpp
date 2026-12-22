@@ -4,6 +4,7 @@
 #include<Backend/FrameLayout.hpp>
 #include<array>
 #include<set>
+#include<stdexcept>
 
 namespace tky {
 // Text fragments retain typed frame references until the save set is finalized.
@@ -27,11 +28,17 @@ class AssemblyText {
     // Cost only: substitute fixed-width frame operands without resolving layout.
     // This never supplies clobber information or changes emitted assembly.
     size_t encodedSizeEstimate() const;
+    // {encoded bytes, CPU_step decode cycles}; displacement/immediate/symbol
+    // fields each incur one extra decoder step in addition to their bytes.
+    std::pair<size_t, size_t> encodedCostEstimate() const;
     AssemblyText& operator+=(const AssemblyText& other);
     friend AssemblyText operator+(AssemblyText left, const AssemblyText& right) { return left += right; }
 };
 
 enum class ScratchClass { Any, Index, Base };
+struct ScratchExhausted : std::runtime_error {
+    ScratchExhausted() : std::runtime_error("instruction selection exhausted compatible scratch registers") {}
+};
 class ScratchRegisters {
     std::array<bool, 8> busy{};
     std::set<std::string> reserved;
@@ -42,6 +49,7 @@ class ScratchRegisters {
     void beginOperation();
     void reserve(const std::string& alias);
     std::string acquire(ScratchClass kind = ScratchClass::Any);
+    bool available(const std::string& alias) const;
     void write(const std::string& alias);
     void release(const std::string& alias);
     const std::set<std::string>& modified() const { return writes; }
