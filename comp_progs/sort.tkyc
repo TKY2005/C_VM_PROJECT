@@ -20,9 +20,10 @@ int main() {
 }
 
 void print_pass() {
-	printf("%CF%CBPass #%02d: ", FOREGROUND, BACKGROUND, pass_counter);
+	printf("Pass #%02d: ", pass_counter);
 	for(int i = 0; i < size; i++) {
-		printf("%lu ", x[i]);
+		if (i) printf(" ");
+		printf("%lu", x[i]);
 	}
 	pass_counter++;
 	printf("\n");
@@ -42,4 +43,4 @@ uint8 size = 0;
 
 funcptr f -> void(char*, ...);
 
-f printf = (f) 0xf9c01a03;
+f printf = (f) 0xf9c019d6;

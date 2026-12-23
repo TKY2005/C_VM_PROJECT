@@ -1,0 +1,344 @@
+// TKYC port of spinning_cube_filled_TKY_float.asm.
+// Build a BIOS-loadable, headerless image at 0x2800:
+//   tkyc.exe comp_progs/spinning_cube_filled_TKY_float.tkyc -f -o spin_comp.tky
+// Load spin_comp.tky at 0x2800, then boot with the compiled BIOS.
+// Run with the same BIOS/stack setup as the assembly demo (DS = SS).
+// Rendering is foreground-only; interrupts remain enabled and there is no delay loop.
+[ADDRESS 0x2800]
+
+#define FB_ADDR 0xf9d10000
+#define BIOS_SCRDIM 3
+#define BG_COLOR 0x06111fff
+#define EDGE_COLOR 0xd4efffff
+#define LOGO_COLOR 0x176ec4ff
+#define LOGO_TOP 18
+#define LOGO_WIDTH 288
+#define LOGO_STRIPE_H 3
+#define LOGO_RUN_COUNT 51
+#define REF_CENTER_X 400
+#define REF_CENTER_Y 242
+#define CUBE_DROP 26
+#define FRAME_COUNT 48
+#define VERTEX_COUNT 8
+#define FACE_COUNT 6
+#define EDGE_COUNT 12
+#define CAMERA_DISTANCE 6.0
+#define FOCAL_LENGTH 300.0
+#define INT_MAX 0x7fffffff
+#define INT_MIN (-2147483647 - 1)
+
+// Keep the first byte executable in both flat and object/linker output.
+// The BIOS has already established the stack and interrupt vector table.
+__entry void start() {
+    __asm jmp main
+}
+
+void main() {
+    query_screen_size();
+    offset_x = screen_width / 2 - REF_CENTER_X;
+    offset_y = screen_height / 2 + CUBE_DROP - REF_CENTER_Y;
+    clear_screen();
+    draw_logo();
+    reset_rotation();
+
+    int32 frame = 0;
+    while (1) {
+        project_vertices();
+        update_visibility();
+        draw_frame(1);
+        // Erase only this frame's geometry, leaving the fixed title untouched.
+        draw_frame(0);
+        frame++;
+        if (frame >= FRAME_COUNT) {
+            frame = 0;
+            reset_rotation();
+        } else {
+            advance_rotation();
+        }
+    }
+}
+
+void query_screen_size() {
+    __asm {
+        xor eax, eax
+        // INT 1: AH=3 returns AX=width/BX=height; AH=4 blocks for line input.
+        mov ah, BIOS_SCRDIM
+        int 0x1
+
+        mov screen_width, ax
+        mov screen_height, bx
+    }
+}
+
+void reset_rotation() {
+    yaw_sin = 0.5;
+    yaw_cos = 0.8660253882408142;
+}
+
+void advance_rotation() {
+    float32 old_sin = yaw_sin;
+    float32 old_cos = yaw_cos;
+    yaw_sin = old_sin * step_cos + old_cos * step_sin;
+    yaw_cos = old_cos * step_cos - old_sin * step_sin;
+}
+
+void project_vertices() {
+    for (int32 i = 0; i < VERTEX_COUNT; i++) {
+        float32 x = cube_vertices[i].x;
+        float32 y = cube_vertices[i].y;
+        float32 z = cube_vertices[i].z;
+        float32 x1 = x * yaw_cos + z * yaw_sin;
+        float32 z1 = z * yaw_cos - x * yaw_sin;
+        float32 y2 = y * pitch_cos + z1 * pitch_sin;
+        float32 z2 = z1 * pitch_cos - y * pitch_sin;
+        float32 scale = FOCAL_LENGTH / (CAMERA_DISTANCE - z2);
+        float32 screen_x = x1 * scale + (float32)REF_CENTER_X;
+        float32 screen_y = y2 * scale + (float32)REF_CENTER_Y;
+        projected_float[i].x = screen_x;
+        projected_float[i].y = screen_y;
+        projected_pixels[i].x = (int32)screen_x;
+        projected_pixels[i].y = (int32)screen_y;
+    }
+}
+
+void update_visibility() {
+    current_face_mask = 0;
+    current_edge_mask = 0;
+    for (int32 i = 0; i < FACE_COUNT; i++) {
+        int32 a = cube_faces[i][0];
+        int32 b = cube_faces[i][1];
+        int32 c = cube_faces[i][2];
+        float32 dx1 = projected_float[b].x - projected_float[a].x;
+        float32 dx2 = projected_float[c].x - projected_float[a].x;
+        float32 dy1 = projected_float[b].y - projected_float[a].y;
+        float32 dy2 = projected_float[c].y - projected_float[a].y;
+        float32 cross = dx1 * dy2 - dx2 * dy1;
+        // Positive winding only: zero, negative and unordered faces are rejected.
+        if (cross > 0.0) {
+            current_face_mask |= 1 << i;
+            current_edge_mask |= face_edge_masks[i];
+        }
+    }
+}
+
+void clear_screen() {
+    int32 count = screen_width * screen_height;
+    for (int32 i = 0; i < count; i++) framebuffer[i] = BG_COLOR;
+}
+
+void draw_logo() {
+    // Match the assembly's unsigned DIV, including displays narrower than the logo.
+    int32 origin = (int32)((uint32)(screen_width - LOGO_WIDTH) / 2);
+    for (int32 i = 0; i < LOGO_RUN_COUNT; i++) {
+        int32 left = origin + logo_spans[i].left;
+        int32 right = origin + logo_spans[i].right;
+        for (int32 row = 0; row < LOGO_STRIPE_H; row++) {
+            int32 y = LOGO_TOP + logo_spans[i].y + row;
+            if (y >= 0 && y < screen_height) {
+                int32 index = y * screen_width;
+                for (int32 x = left; x < right; x++) {
+                    if (x >= 0 && x < screen_width) framebuffer[index + x] = LOGO_COLOR;
+                }
+            }
+        }
+    }
+}
+
+void draw_frame(int32 colored) {
+    for (int32 i = 0; i < FACE_COUNT; i++) {
+        if ((current_face_mask & (1 << i)) != 0) {
+            uint32 color = BG_COLOR;
+            if (colored) color = face_colors[i];
+            draw_quad(i, color);
+        }
+    }
+    uint32 edge_color = BG_COLOR;
+    if (colored) edge_color = EDGE_COLOR;
+    for (int32 i = 0; i < EDGE_COUNT; i++) {
+        if ((current_edge_mask & (1 << i)) != 0) {
+            int32 a = cube_edges[i][0];
+            int32 b = cube_edges[i][1];
+            draw_line(projected_pixels[a].x + offset_x,
+                      projected_pixels[a].y + offset_y,
+                      projected_pixels[b].x + offset_x,
+                      projected_pixels[b].y + offset_y, edge_color);
+        }
+    }
+}
+
+// Integer DDA: prepare each edge once, then advance intersections by additions.
+// Shared scratch matches the assembly renderer and is intentionally non-reentrant.
+void draw_quad(int32 face, uint32 color) {
+    int32 min_y = INT_MAX;
+    int32 max_y = INT_MIN;
+    for (int32 i = 0; i < 4; i++) {
+        int32 vertex = cube_faces[face][i];
+        quad_points[i].x = projected_pixels[vertex].x + offset_x;
+        int32 y = projected_pixels[vertex].y + offset_y;
+        quad_points[i].y = y;
+        if (y < min_y) min_y = y;
+        if (y > max_y) max_y = y;
+    }
+    if (max_y <= 0) return;
+
+    for (int32 i = 0; i < 4; i++) {
+        int32 next = (i + 1) & 3;
+        int32 x0 = quad_points[i].x;
+        int32 y0 = quad_points[i].y;
+        int32 x1 = quad_points[next].x;
+        int32 y1 = quad_points[next].y;
+        DdaEdge* edge = &quad_edges_work[i];
+        if (y0 == y1) {
+            edge.y_start = 0;
+            edge.y_end = 0;
+        } else {
+            if (y0 > y1) {
+                int32 swap = x0;
+                x0 = x1;
+                x1 = swap;
+                swap = y0;
+                y0 = y1;
+                y1 = swap;
+            }
+            int32 dx = x1 - x0;
+            int32 sign = 1;
+            if (dx < 0) {
+                sign = -1;
+                dx = -dx;
+            }
+            int32 dy = y1 - y0;
+            edge.y_start = y0;
+            edge.y_end = y1;
+            edge.x = x0;
+            edge.step = (dx / dy) * sign;
+            edge.remainder = dx % dy;
+            edge.error = 0;
+            edge.dy = dy;
+            edge.sign = sign;
+        }
+    }
+
+    // Keep negative rows in the DDA walk so clipping does not change its phase.
+    // Edge coverage is half-open vertically; fill spans are inclusive horizontally.
+    for (int32 y = min_y; y < max_y; y++) {
+        int32 min_x = INT_MAX;
+        int32 max_x = INT_MIN;
+        for (int32 i = 0; i < 4; i++) {
+            DdaEdge* edge = &quad_edges_work[i];
+            if (y >= edge.y_start && y < edge.y_end) {
+                int32 x = edge.x;
+                if (x < min_x) min_x = x;
+                if (x > max_x) max_x = x;
+                edge.x += edge.step;
+                edge.error += edge.remainder;
+                if (edge.error >= edge.dy) {
+                    edge.error -= edge.dy;
+                    edge.x += edge.sign;
+                }
+            }
+        }
+        if (y >= 0 && y < screen_height && min_x != INT_MAX) {
+            if (min_x < 0) min_x = 0;
+            if (max_x >= screen_width) max_x = screen_width - 1;
+            int32 index = y * screen_width + min_x;
+            for (int32 remaining = max_x - min_x + 1; remaining > 0; remaining--) {
+                framebuffer[index++] = color;
+            }
+        }
+    }
+}
+
+// Bresenham with an incremental framebuffer index and per-pixel clipping.
+void draw_line(int32 x0, int32 y0, int32 x1, int32 y1, uint32 color) {
+    int32 dx = x1 - x0;
+    int32 sx = 1;
+    if (x0 >= x1) {
+        dx = x0 - x1;
+        sx = -1;
+    }
+    int32 dy = y1 - y0;
+    int32 sy = 1;
+    if (y0 >= y1) {
+        dy = y0 - y1;
+        sy = -1;
+    }
+    int32 error = dx - dy;
+    int32 index = y0 * screen_width + x0;
+    int32 stride = screen_width * sy;
+    while (1) {
+        if (x0 >= 0 && x0 < screen_width && y0 >= 0 && y0 < screen_height) {
+            framebuffer[index] = color;
+        }
+        if (x0 == x1 && y0 == y1) return;
+        int32 twice_error = error * 2;
+        if (twice_error + dy > 0) {
+            error -= dy;
+            x0 += sx;
+            index += sx;
+        }
+        if (twice_error < dx) {
+            error += dx;
+            y0 += sy;
+            index += stride;
+        }
+    }
+}
+
+struct Point { int32 x, y; }
+struct FloatPoint { float32 x, y; }
+struct Vertex { float32 x, y, z; }
+struct LogoSpan { int32 left, right, y; }
+struct DdaEdge {
+    int32 y_start, y_end, x, step, remainder, error, dy, sign;
+}
+
+uint32* const framebuffer = (uint32*)FB_ADDR;
+int32 screen_width, screen_height, offset_x, offset_y;
+float32 yaw_sin, yaw_cos;
+uint32 current_face_mask, current_edge_mask;
+FloatPoint[VERTEX_COUNT] projected_float;
+Point[VERTEX_COUNT] projected_pixels;
+Point[4] quad_points;
+DdaEdge[4] quad_edges_work;
+
+// Exact decimal spellings of the original binary32 constants.
+const float32 step_sin = 0.13052618503570557;  // 0x3e05a8a8, sin(pi/24)
+const float32 step_cos = 0.9914448857307434;   // 0x3f7dcf55, cos(pi/24)
+const float32 pitch_sin = 0.4338837265968323;  // 0x3ede2602, sin(pi/7)
+const float32 pitch_cos = 0.9009688496589661;  // 0x3f66a5e5, cos(pi/7)
+
+const uint32[FACE_COUNT] face_colors = {
+    0x31598eff, 0x267bbbff, 0x42c7daff, 0x397fe1ff, 0x7edcfdff, 0x4166aeff
+};
+// TKYC applies type-side array bounds from left to right (inner bound first).
+const int32[4][FACE_COUNT] cube_faces = {
+    {0, 3, 2, 1}, {4, 5, 6, 7}, {0, 1, 5, 4},
+    {1, 2, 6, 5}, {2, 3, 7, 6}, {3, 0, 4, 7}
+};
+const int32[2][EDGE_COUNT] cube_edges = {
+    {0, 1}, {1, 2}, {2, 3}, {3, 0},
+    {4, 5}, {5, 6}, {6, 7}, {7, 4},
+    {0, 4}, {1, 5}, {2, 6}, {3, 7}
+};
+const uint32[FACE_COUNT] face_edge_masks = {15, 240, 785, 1570, 3140, 2440};
+const Vertex[VERTEX_COUNT] cube_vertices = {
+    {-1.0, -1.0, -1.0}, {1.0, -1.0, -1.0},
+    {1.0, 1.0, -1.0}, {-1.0, 1.0, -1.0},
+    {-1.0, -1.0, 1.0}, {1.0, -1.0, 1.0},
+    {1.0, 1.0, 1.0}, {-1.0, 1.0, 1.0}
+};
+
+// Original horizontal logo runs: left, exclusive right, y relative to LOGO_TOP.
+const LogoSpan[LOGO_RUN_COUNT] logo_spans = {
+    {0, 48, 0}, {120, 132, 0}, {150, 162, 0}, {240, 252, 0}, {276, 288, 0},
+    {0, 48, 6}, {120, 132, 6}, {144, 156, 6}, {240, 252, 6}, {276, 288, 6},
+    {18, 30, 12}, {120, 132, 12}, {138, 150, 12}, {246, 258, 12}, {270, 282, 12},
+    {18, 30, 18}, {120, 144, 18}, {246, 258, 18}, {270, 282, 18},
+    {18, 30, 24}, {120, 144, 24}, {252, 276, 24},
+    {18, 30, 30}, {120, 150, 30}, {258, 270, 30},
+    {18, 30, 36}, {120, 132, 36}, {138, 150, 36}, {258, 270, 36},
+    {18, 30, 42}, {120, 132, 42}, {144, 156, 42}, {258, 270, 42},
+    {18, 30, 48}, {78, 90, 48}, {120, 132, 48}, {150, 162, 48}, {198, 210, 48}, {258, 270, 48},
+    {18, 30, 54}, {78, 90, 54}, {120, 132, 54}, {150, 162, 54}, {198, 210, 54}, {258, 270, 54},
+    {18, 30, 60}, {78, 90, 60}, {120, 132, 60}, {150, 162, 60}, {198, 210, 60}, {258, 270, 60}
+};

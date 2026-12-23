@@ -101,4 +101,4 @@ void xorc(char* s, uint32 key) {
 char* prompt = "Enter text to cipher: ";
 char[256] s;
 
-uint32* bstoi = 0xf9c009f5;
+uint32* bstoi = 0xf9c009ba;

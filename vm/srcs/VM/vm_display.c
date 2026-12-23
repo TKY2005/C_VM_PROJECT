@@ -120,9 +120,9 @@ void* window_update(void* arg) {
             end_reset_requested = false;
         }
 
-        if (IsKeyDown(KEY_F12)) {
+        if ((IsKeyDown(KEY_RIGHT_CONTROL) && IsKeyDown(KEY_F10)) && !reg_check_flag(vm_cpu->registers, FLG_T)) {
             reg_set_flags(vm_cpu->registers, FLG_T);
-            printf("F12 pressed.\n");
+            printf("Debugger enabled.\n");
         }
 
         while ((key = GetKeyPressed()) > 0) {
