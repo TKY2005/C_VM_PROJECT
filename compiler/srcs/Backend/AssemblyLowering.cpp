@@ -36,6 +36,11 @@ struct Lowering {
     std::map<std::pair<size_t, size_t>, size_t> occurrences;
     Token location;
     ScratchRegisters scratch;
+    bool activeCounter = false;
+    void beginOperation() {
+        scratch.beginOperation();
+        if (activeCounter) scratch.write("ecx");
+    }
     std::map<std::string, FunctionAssemblyPlan> plans;
     FunctionAssemblyPlan* planning = nullptr;
     std::set<std::pair<size_t, size_t>> parameterStores;
@@ -72,6 +77,7 @@ struct Lowering {
     size_t blockCount = 0;
     std::vector<size_t> allocationWeights;
     std::optional<IRLiveness> allocationLiveness;
+    bool recolorPlan = false;
     std::set<std::string> compilerControlled;
     struct ConditionalCall { size_t callBlock, join; const IRInstruction* call; bool whenTrue; };
     std::map<size_t, ConditionalCall> conditionalCalls;
@@ -86,9 +92,49 @@ struct Lowering {
         if (planning) planning->body.push_back({text, false});
         else out << "    " << text.literal() << '\n';
     }
-    void label(const std::string& text) {
-        if (planning) planning->body.push_back({text, true});
+    // Explicit register effects at selection sites. This helper never reads
+    // assembly text: unknown/memory operands retain the ordinary barrier.
+    void registerOperation(const std::string& machine, const AssemblyText& destination,
+                           const AssemblyText& source = AssemblyText{}, bool readsDestination = true,
+                           bool flags = true, const std::string& sourceStorage = {}) {
+        auto d = destination.frameReferences().empty() ? ScratchRegisters::root(destination.literal()) : std::nullopt;
+        auto s = source.frameReferences().empty() ? ScratchRegisters::root(source.literal()) : std::nullopt;
+        auto literal = source.frameReferences().empty() ? source.literal() : std::string{};
+        bool immediate = !literal.empty() && literal.find_first_not_of("0123456789-") == std::string::npos;
+        line(machine + " " + destination + (literal.empty() && source.frameReferences().empty() ? AssemblyText{} : ", " + source));
+        static const std::set<std::string> pure {"mov", "movsx", "add", "sub", "inc", "dec", "mul", "and", "or", "xor", "nand", "nor", "not", "shl", "shr"};
+        bool spill = sourceStorage.find("$slot:") == 0;
+        if (planning && pure.count(machine) && d && (s || immediate || literal.empty() || spill) &&
+            (source.frameReferences().empty() || spill)) {
+            AssemblyLine::Effects e; e.writes.insert(*d); e.writesFlags = flags;
+            if (readsDestination) e.reads.insert(*d);
+            if (s) e.reads.insert(*s);
+            planning->body.back().effects = std::move(e);
+            if (spill) planning->body.back().operation = AssemblyLine::RegisterOperation{machine, sourceStorage, destination, source};
+        }
+    }
+    void label(const std::string& text, bool boundary = true) {
+        if (planning) planning->body.push_back({text, true, {}, boundary});
         else out << '.' << text << '\n';
+    }
+    std::string copyStorage(const std::string& name) const {
+        if (countdownValues.count(name)) return "$reg:ecx";
+        if (auto reg = allocatedRegisters.find(name); reg != allocatedRegisters.end()) return "$reg:" + reg->second;
+        if (name == cachedValue) return "$reg:eax";
+        if (selectedValues.count(name) || immediateValues.count(name)) return {};
+        auto found = definitions.find(name);
+        if (found != definitions.end() && found->second->opcode != "alloca" && found->second->opcode != "materialize" &&
+            found->second->opcode != "phi" && supported(found->second->type)) {
+            auto slot = coalescedSlots.find(name);
+            if (slot == coalescedSlots.end()) return "$slot:" + name;
+        }
+        return {};
+    }
+    void scalarCopy(const AssemblyText& destination, const AssemblyText& source,
+                    const std::string& destinationStorage, const std::string& sourceStorage) {
+        line("mov " + destination + ", " + source);
+        if (planning && c.optimization == OptimizationLevel::O1 && !destinationStorage.empty() && !sourceStorage.empty())
+            planning->body.back().copy = AssemblyLine::Copy{destinationStorage, sourceStorage, destination, source};
     }
     AssemblyText objectAddress(const std::string& name) const { return AssemblyText::address(name); }
     AssemblyText objectMemory(const std::string& name) const {
@@ -164,7 +210,7 @@ struct Lowering {
             bool sign = type.name == "int8" || type.name == "int16";
             // MOV/MOVSX read the narrow alias before replacing the full register.
             // Partial register writes alone would leave stale upper bits.
-            line(std::string(sign ? "movsx " : "mov ") + reg + ", " + lane);
+            registerOperation(sign ? "movsx" : "mov", reg, lane, false, false);
             return;
         }
         line("and " + reg + ", " + std::to_string(bytes == 1 ? 255 : 65535));
@@ -185,12 +231,13 @@ struct Lowering {
         auto file = files.emplace(token.sourceFile, files.size()).first->second;
         auto key = std::make_pair(file, size_t(token.row));
         label(prefix + "_S" + std::to_string(file) + "_L" + std::to_string(token.row) + "_" +
-              std::to_string(occurrences[key]++));
+              std::to_string(occurrences[key]++), false);
         lastFile = token.sourceFile; lastLine = token.row;
     }
     // Local alloca names denote addresses; other local SSA names denote spilled values.
     Operand select(const std::string& name) const {
         if (name.empty()) fail("empty IR operand");
+        if (countdownValues.count(name)) return {Operand::Kind::Register,"ecx"};
         if (auto reg = allocatedRegisters.find(name); reg != allocatedRegisters.end()) return {Operand::Kind::Register, reg->second};
         if (name == cachedValue) return {Operand::Kind::Register, "eax"};
         if (auto found = selectedValues.find(name); found != selectedValues.end()) return found->second;
@@ -246,8 +293,9 @@ struct Lowering {
         }
         if (source.kind != Operand::Kind::Address) {
             if (c.optimization == OptimizationLevel::O1 && source.kind == Operand::Kind::Immediate && source.text.literal() == "0")
-                line("xor " + reg + ", " + reg);
-            else line("mov " + reg + ", " + source.text);
+                registerOperation("xor", reg, reg);
+            else if (source.kind == Operand::Kind::Immediate) registerOperation("mov", reg, source.text, false, false);
+            else scalarCopy(reg, source.text, "$reg:" + reg, copyStorage(name));
             return;
         }
         if (name[0] == '@') { line("la " + reg + ", " + source.text); return; }
@@ -420,7 +468,7 @@ struct Lowering {
             auto pending = edge.copies;
             pending.erase(std::remove_if(pending.begin(), pending.end(), [&](const PhiCopy& p) { return storageIdentity(p.source) == storageIdentity(p.destination); }), pending.end());
             auto move = [&](const PhiCopy& p) {
-                scratch.beginOperation(); marker(p.location);
+                beginOperation(); marker(p.location);
                 if (aggregate(p.type)) copyValue(p.destination, p.source, c.sizeOf(p.type, p.location), true, true);
                 else {
                     auto destination = allocatedRegisters.find(p.destination);
@@ -588,7 +636,7 @@ struct Lowering {
         requireWord(ins.type); if (!uses[ins.result]) return;
         if (!normalized) normalize(ins.type);
         if (registerResults.count(ins.result)) { nextCachedValue = ins.result; return; }
-        line("mov " + objectMemory(ins.result) + ", eax");
+        scalarCopy(objectMemory(ins.result), "eax", copyStorage(ins.result), "$reg:eax");
     }
     void boolean(const std::string& jump, const std::string& reg = "eax", std::optional<bool> unordered = {}) {
         scratch.write(reg);
@@ -662,8 +710,45 @@ struct Lowering {
     void integerOperation(const std::string& machine, const std::string& operation,
                           const AssemblyText& destination, const AssemblyText& source, const std::string& right) {
         if (c.optimization == OptimizationLevel::O1 && (operation == "+" || operation == "-") && right == "1")
-            line(std::string(operation == "+" ? "inc " : "dec ") + destination);
-        else line(machine + " " + destination + ", " + source);
+            registerOperation(operation == "+" ? "inc" : "dec", destination);
+        else registerOperation(machine, destination, source, true, true, copyStorage(right));
+    }
+    void integerALU(const IRInstruction& ins, const std::string& machine, const std::string& operation,
+                    std::string left, std::string right) {
+        bool commutative = operation == "+" || operation == "*" || operation == "&" || operation == "|" ||
+            operation == "^" || operation == "nand" || operation == "nor";
+        if (c.optimization == OptimizationLevel::O1 && commutative) {
+            auto score = [&](const std::string& v) {
+                // Only a legal in-place consumer can outrank cached EAX. A
+                // narrow result uses the accumulator path; loading its other
+                // operand first would destroy a cached RHS before reading it.
+                if (width(ins.type) == 4 && storageIdentity(ins.result) == storageIdentity(v)) return 3;
+                if (v == cachedValue) return 2;
+                return 0;
+            };
+            // SSA operands have already been evaluated: this changes value
+            // roles only, never execution order or floating-point arithmetic.
+            if (score(right) > score(left)) std::swap(left, right);
+        }
+        bool inPlace = (allocatedRegisters.count(ins.result) || coalescedSlots.count(ins.result)) &&
+            storageIdentity(ins.result) == storageIdentity(left);
+        if (inPlace && width(ins.type) == 4 && operation != "/" && operation != "%") {
+            auto source = select(right); auto destination = objectMemory(ins.result);
+            if (source.kind == Operand::Kind::Address || (source.kind == Operand::Kind::Memory && !allocatedRegisters.count(ins.result))) {
+                auto reg = scratch.acquire(); value(right, reg); source.text = reg;
+            }
+            integerOperation(machine, operation, destination, source.text, right);
+        } else if (auto destination = allocatedRegisters.find(ins.result);
+                   c.optimization == OptimizationLevel::O1 && destination != allocatedRegisters.end() && width(ins.type) == 4 &&
+                   operation != "/" && operation != "%" &&
+                   (storageIdentity(ins.result) != storageIdentity(right) || left == right)) {
+            value(left, destination->second); auto source = read(right);
+            integerOperation(machine, operation, destination->second, source, right);
+        } else {
+            value(left, "eax"); auto source = read(right);
+            integerOperation(machine, operation, "eax", source, right); save(ins);
+        }
+        recordZeroFlag(ins);
     }
     bool fixedLoad(const IRInstruction& ins) const {
         if (ins.opcode != "load" || ins.result.empty() || ins.operands.size() != 1 || !supported(ins.type)) return false;
@@ -788,6 +873,10 @@ struct Lowering {
             for (size_t ii = 0; ii < f.blocks[bi].instructions.size(); ++ii) {
                 const auto& ins = f.blocks[bi].instructions[ii];
                 if (deadValues.count(&ins) || immediateValues.count(ins.result)) continue;
+                // A fused consumer executes here, not at its selected-away
+                // binary producer. Keep the preceding value through that pure
+                // producer only; never extend EAX across actual emitted work.
+                if (c.optimization == OptimizationLevel::O1 && selectedInstructions.count({bi, ii})) continue;
                 const auto& op = ins.opcode;
                 // Each consumer reads its first value into EAX before selecting
                 // other operands. Pointer/address and call consumers use separate
@@ -801,6 +890,17 @@ struct Lowering {
                     !addresses.count(previous->result) && !selectedInstructions.count({bi, ii}) &&
                     (c.optimization == OptimizationLevel::O1 || (previous->location.sourceFile == ins.location.sourceFile && previous->location.row == ins.location.row)))
                     registerResults.insert(previous->result);
+                if (previous && c.optimization == OptimizationLevel::O1 && !previous->result.empty() &&
+                    uses[previous->result] == 1 && width(previous->type) == 4 && supported(previous->type) &&
+                    previous->opcode != "phi" && previous->opcode != "alloca" && !addresses.count(previous->result)) {
+                    const auto* binary = &ins;
+                    if (auto fused = complementedBitwise.find(ins.result); fused != complementedBitwise.end()) binary = fused->second;
+                    bool commutative = binary->opcode == "add" || binary->opcode == "binary.+" || binary->opcode == "binary.*" ||
+                        binary->opcode == "binary.&" || binary->opcode == "binary.|" || binary->opcode == "binary.^";
+                    if (commutative && !floatType(binary->type) && binary->operands.size() == 2 &&
+                        (binary->operands[0] == previous->result || binary->operands[1] == previous->result))
+                        registerResults.insert(previous->result);
+                }
                 if (previous && c.optimization == OptimizationLevel::O1 &&
                     (op == "call" || op == "call_raw") && ins.callArguments.size() == 1 &&
                     ins.callArguments[0].value == previous->result && uses[previous->result] == 1 &&
@@ -834,6 +934,24 @@ struct Lowering {
         std::set<std::string> elided;
         for (const auto& [b, i] : selectedInstructions)
             if (!f.blocks[b].instructions[i].result.empty()) elided.insert(f.blocks[b].instructions[i].result);
+        if (loopPlan) for (size_t b = 1; b < f.blocks.size(); ++b) {
+            const auto& code = f.blocks[b].instructions;
+            if (code.size() < 4) continue;
+            const auto& branch = code.back(); const auto& cmp = code[code.size()-3];
+            if (branch.opcode != "br_if" || branch.operands[1] != f.blocks[b].label ||
+                (cmp.opcode != "compare.<<int32>" && cmp.opcode != "compare.<<uint32>") ||
+                cmp.operands.size() != 2 || !definitions.count(cmp.operands[0])) continue;
+            const auto& inc = *definitions.at(cmp.operands[0]);
+            if ((inc.opcode != "add" && inc.opcode != "binary.+") || inc.operands.size() != 2 ||
+                !definitions.count(inc.operands[0]) || uses[inc.result] != 2) continue;
+            const auto& iv = *definitions.at(inc.operands[0]);
+            if (iv.opcode == "phi" && uses[iv.result] == 1 && iv.type == inc.type) {
+                // Trial the counter without a persistent color. Coalesced
+                // frame slots remain a valid fallback if counted selection
+                // cannot prove the exact-trip plan below.
+                elided.insert(iv.result); elided.insert(inc.result);
+            }
+        }
         if (loopPlan) for (const auto& b : f.blocks) for (size_t k = 1; k < b.instructions.size(); ++k) {
             const auto& load = b.instructions[k-1]; const auto& op = b.instructions[k];
             if (load.opcode != "load" || uses[load.result] != 1 || width(load.type) != 4 ||
@@ -954,6 +1072,23 @@ struct Lowering {
                     allocatedRegisters.at(name) != reg && scores[name] > scores[i.result]) continue;
                 allocatedRegisters[name] = reg;
                 for (const auto& member : groups[root(name)]) { allocatedRegisters[member] = reg; registerResults.erase(member); }
+            }
+        }
+        if (recolorPlan) for (const auto& b : f.blocks) for (const auto& i : b.instructions) {
+            if (i.operands.size() != 2 || width(i.type) != 4 || floatType(i.type) || deadValues.count(&i) ||
+                unsafeAcrossCall.count(i.result) || flagResults.count(i.result) || addresses.count(i.result) ||
+                immediateValues.count(i.result) || elided.count(i.result)) continue;
+            bool commutative = i.opcode == "add" || i.opcode == "binary.+" || i.opcode == "binary.*" ||
+                i.opcode == "binary.&" || i.opcode == "binary.|" || i.opcode == "binary.^";
+            bool destructive = commutative || i.opcode == "sub" || i.opcode == "binary.-" ||
+                i.opcode == "binary.<<" || i.opcode == "binary.>>";
+            if (!destructive) continue;
+            for (size_t operand = 0; operand < (commutative ? 2u : 1u); ++operand) {
+                auto input = allocatedRegisters.find(i.operands[operand]);
+                if (input == allocatedRegisters.end() || !available(i.result, input->second)) continue;
+                // Interference proves the input dies here. This is a bounded
+                // whole-group recolor, not an unpriced destructive overwrite.
+                auto reg = input->second; color(i.result, reg); break;
             }
         }
     }
@@ -1444,7 +1579,7 @@ struct Lowering {
             if (ins.operands.size() % 2) fail("malformed switch IR");
             for (size_t i = 2; i < ins.operands.size(); i += 2) {
                 auto source = read(operand(i)); line("cmp eax, " + source); line("je " + branchTarget(bi, operand(i + 1)));
-                scratch.beginOperation(); accumulator(); // Only the selector remains live between cases.
+                beginOperation(); accumulator(); // Only the selector remains live between cases.
             }
             line("jmp " + branchTarget(bi, operand(1)));
         } else if (op == "call" || op == "call_raw") {
@@ -1453,7 +1588,7 @@ struct Lowering {
             });
             if (found == frame->calls.end()) fail("call is missing frame metadata");
             if (found->result.kind == ReturnKind::Indirect) {
-                value(ins.result, "eax"); line("push eax"); scratch.beginOperation();
+                value(ins.result, "eax"); line("push eax"); beginOperation();
             }
             for (const auto& argument : found->arguments) {
                 if (aggregate(argument.type)) {
@@ -1462,7 +1597,7 @@ struct Lowering {
                     copyMemory(dest, src, argument.valueSize, privateRange(argument.name, argument.valueSize));
                     for (uint32_t pad = argument.valueSize; pad < argument.slotSize; ++pad)
                         line("mov byte[sp + " + std::to_string(pad) + "], 0");
-                    scratch.beginOperation(); continue;
+                    beginOperation(); continue;
                 }
                 requireWord(argument.type);
                 auto forwarded = forwardedArguments.find(argument.name);
@@ -1482,7 +1617,7 @@ struct Lowering {
                     line("push eax");
                 }
                 if (forwarded != forwardedArguments.end()) selectedValues.erase(argument.name);
-                scratch.beginOperation(); // Pushed arguments no longer occupy scratch registers.
+                beginOperation(); // Pushed arguments no longer occupy scratch registers.
             }
             marker(ins.location);
             // Opaque callees may clobber any working register. Record those
@@ -1493,7 +1628,7 @@ struct Lowering {
             else { auto target = read(operand(0)); line("call " + target); }
             if (found->cleanupBytes) line("add sp, " + std::to_string(found->cleanupBytes));
             if (c.optimization == OptimizationLevel::O1) {
-                scratch.beginOperation(); accumulator(); // Only the returned EAX value survives the call.
+                beginOperation(); accumulator(); // Only the returned EAX value survives the call.
             }
             if (!ins.result.empty() && found->result.kind != ReturnKind::Indirect) {
                 auto store = callStores.find(ins.result);
@@ -1519,8 +1654,8 @@ struct Lowering {
             } else if (op == "neg") {
                 value(operand(0), "eax"); line("not eax"); line("inc eax");
             } else if (auto fused = complementedBitwise.find(ins.result); fused != complementedBitwise.end()) {
-                value(fused->second->operands[0], "eax"); auto source = read(fused->second->operands[1]);
-                line(std::string(fused->second->opcode == "binary.&" ? "nand" : "nor") + " eax, " + source);
+                auto machine = std::string(fused->second->opcode == "binary.&" ? "nand" : "nor");
+                integerALU(ins, machine, machine, fused->second->operands[0], fused->second->operands[1]); return;
             } else { value(operand(0), "eax"); line("not eax"); }
             save(ins);
             if (!floatType(ins.type)) recordZeroFlag(ins);
@@ -1546,30 +1681,7 @@ struct Lowering {
             if (operation == ">>" && ins.type.name == "int32") {
                 arithmeticShift(operand(0), operand(1)); save(ins); return;
             }
-            bool inPlace = (allocatedRegisters.count(ins.result) || coalescedSlots.count(ins.result)) &&
-                storageIdentity(ins.result) == storageIdentity(operand(0));
-            if (inPlace &&
-                width(ins.type) == 4 && operation != "/" && operation != "%") {
-                auto source = select(operand(1)); auto destination = objectMemory(ins.result);
-                if (source.kind == Operand::Kind::Address || (source.kind == Operand::Kind::Memory && !allocatedRegisters.count(ins.result))) {
-                    auto reg = scratch.acquire(); value(operand(1), reg); source.text = reg;
-                }
-                integerOperation(machine->second, operation, destination, source.text, operand(1));
-                recordZeroFlag(ins);
-                return;
-            }
-            auto destination = allocatedRegisters.find(ins.result);
-            if (c.optimization == OptimizationLevel::O1 && destination != allocatedRegisters.end() && width(ins.type) == 4 &&
-                operation != "/" && operation != "%" &&
-                (storageIdentity(ins.result) != storageIdentity(operand(1)) || operand(0) == operand(1))) {
-                value(operand(0), destination->second); auto source = read(operand(1));
-                integerOperation(machine->second, operation, destination->second, source, operand(1));
-                recordZeroFlag(ins);
-                return;
-            }
-            value(operand(0), "eax"); auto source = read(operand(1));
-            integerOperation(machine->second, operation, "eax", source, operand(1)); save(ins);
-            recordZeroFlag(ins);
+            integerALU(ins, machine->second, operation, operand(0), operand(1));
         } else if (op.find("compare.") == 0) {
             comparisonValue(ins, previousZero);
         } else if (op.find("truth<") == 0 || op.find("logical_not<") == 0) {
@@ -1598,6 +1710,19 @@ struct Lowering {
                 if (destination != allocatedRegisters.end()) { value(operand(0), destination->second); return; }
             }
             auto source = select(operand(0));
+            if (c.optimization == OptimizationLevel::O1 && !sourceFloat && !targetFloat && width(ins.type) < 4 &&
+                source.kind == Operand::Kind::Register && !source.loadedType) {
+                auto alias = ScratchRegisters::lowAlias(source.text.literal(), width(ins.type));
+                if (alias) {
+                    auto destination = allocatedRegisters.find(ins.result);
+                    auto reg = destination == allocatedRegisters.end() ? std::string("eax") : destination->second;
+                    scratch.write(reg); // The extension replaces the full register, including upper bits.
+                    bool sign = ins.type.name == "int8" || ins.type.name == "int16";
+                    registerOperation(sign ? "movsx" : "mov", reg, *alias, false, false);
+                    if (destination == allocatedRegisters.end()) save(ins, true);
+                    return;
+                }
+            }
             if (!sourceFloat && !targetFloat && width(ins.type) == 4 && source.kind == Operand::Kind::Address &&
                 operand(0)[0] == '@' && !registerResults.count(ins.result) && uses[ins.result]) {
                 line("la " + objectMemory(ins.result) + ", " + source.text); return;
@@ -1637,6 +1762,13 @@ struct Lowering {
             }
             value(operand(0), "eax");
             if (op == "element_addr") {
+                auto constantIndex = select(operand(1)), constantScale = select(operand(2));
+                if (c.optimization == OptimizationLevel::O1 && constantIndex.kind == Operand::Kind::Immediate &&
+                    constantScale.kind == Operand::Kind::Immediate) {
+                    auto offset = uint32_t(std::stoull(constantIndex.text.literal())) * uint32_t(std::stoull(constantScale.text.literal()));
+                    if (offset) registerOperation("add","eax",std::to_string(offset));
+                    save(ins); return;
+                }
                 auto index = scratch.acquire(); value(operand(1), index); auto scale = read(operand(2));
                 line("mul " + index + ", " + scale); line("add eax, " + index);
             } else { auto offset = read(operand(1)); line("add eax, " + offset); }
@@ -1725,12 +1857,16 @@ struct Lowering {
         const IRInstruction* constantStore = nullptr;
     };
     std::map<size_t, CountedLoop> countedLoops;
+    std::map<size_t, std::string> counterEntries;
+    std::set<size_t> counterBlocks;
+    std::set<std::string> countdownValues;
     const IRInstruction* zeroGuard = nullptr;
     std::string guardReg;
     std::string arrayBase, baseRegister;
     bool loopPlan = false;
     void prepareLoopPlan(const IRFunction& f) {
-        countedLoops.clear(); arrayBase.clear(); baseRegister.clear(); zeroGuard = nullptr;
+        countedLoops.clear(); counterEntries.clear(); counterBlocks.clear(); countdownValues.clear();
+        arrayBase.clear(); baseRegister.clear(); zeroGuard = nullptr;
         if (!loopPlan) return;
         IRControlFlow cfg(f);
         std::map<std::string, size_t> benefit;
@@ -1757,11 +1893,14 @@ struct Lowering {
             auto d = definitions.find(cmp.operands[0]);
             if (d == definitions.end()) continue;
             const auto& inc = *d->second;
-            if ((inc.opcode != "add" && inc.opcode != "binary.+") || inc.operands[1] != "1" ||
+            if ((inc.opcode != "add" && inc.opcode != "binary.+") || inc.operands.size() != 2 || inc.operands[1].empty() ||
+                inc.operands[1].find_first_not_of("0123456789") != std::string::npos ||
                 !definitions.count(inc.operands[0])) continue;
+            auto step = std::stoull(inc.operands[1]);
+            if (!step || step > UINT32_MAX) continue;
             const auto& iv = *definitions.at(inc.operands[0]);
             if (iv.opcode != "phi" || iv.type != inc.type || cmp.opcode != "compare.<<" + iv.type.name + ">" ||
-                iv.operands.size() != 2 || !allocatedRegisters.count(iv.result) ||
+                iv.operands.size() != 2 || (!allocatedRegisters.count(iv.result) && !(uses[iv.result] == 1 && uses[inc.result] == 2)) ||
                 storageIdentity(iv.result) != storageIdentity(inc.result)) continue;
             const auto& pre = f.blocks[b-1];
             bool zero = false, unit = false, simple = true, fill = true;
@@ -1782,6 +1921,12 @@ struct Lowering {
                     if (floatType(i.type) || i.opcode == "cast<float32>") simple = false;
                     if (width(i.type) == 4 && allocatedRegisters.count(i.result) &&
                         storageIdentity(i.result) == storageIdentity(i.operands[0])) continue;
+                } else if (i.opcode == "call") {
+                    // The normal ABI preserves ECX; the transitive summary
+                    // excludes raw/indirect/assembly paths. Reserve the counter
+                    // during argument setup and generated transfer helpers too.
+                    if (i.operands.empty() || !compilerControlled.count(i.operands[0]) || aggregate(i.type)) simple = false;
+                    fill = false;
                 } else if (!irPure(i)) simple = false;
                 if (!store && i.opcode == "store" && width(i.type) == 4 && select(i.operands[0]).kind == Operand::Kind::Immediate)
                     store = &i;
@@ -1794,12 +1939,14 @@ struct Lowering {
             if (enter.opcode == "br" && enter.operands[0] == block.label &&
                 !bound.empty() && bound.find_first_not_of("0123456789") == std::string::npos) {
                 auto n = std::stoull(bound);
-                if (!n || n > (iv.type.name == "int32" ? uint64_t(INT32_MAX) : uint64_t(UINT32_MAX))) continue;
-                plan.count = bound;
+                auto limit = iv.type.name == "int32" ? uint64_t(INT32_MAX) : uint64_t(UINT32_MAX);
+                auto count = (n + step - 1) / step;
+                if (!n || n > limit || count * step > limit) continue;
+                plan.count = std::to_string(count);
             } else {
                 // A canonical guard is required for a runtime trip count.
                 // Its only two uses are the guard and this latch comparison.
-                if (b != 1 || pre.instructions.size() != 3 || enter.opcode != "br_if" ||
+                if (step != 1 || b != 1 || pre.instructions.size() != 3 || enter.opcode != "br_if" ||
                     enter.operands[1] != block.label || enter.operands[2] != branch.operands[2] ||
                     uses[bound] != 2 || !allocatedRegisters.count(bound) ||
                     !std::any_of(f.parameters.begin(), f.parameters.end(), [&](const auto& p) {
@@ -1840,6 +1987,68 @@ struct Lowering {
             countedLoops[b] = plan;
             selectedInstructions.insert({b,code.size()-3});
             selectedInstructions.insert({b,code.size()-2});
+            // Once the exact count owns the latch, an induction used solely
+            // by that latch/backedge has no address, exit-value or flag use.
+            if (uses[iv.result] == 1 && uses[inc.result] == 2) {
+                for (size_t k = 0; k < code.size(); ++k) if (&code[k] == &inc) selectedInstructions.insert({b,k});
+                auto edge = phiEdges.find({b-1, block.label});
+                if (edge != phiEdges.end()) {
+                    auto& copies = edge->second.copies;
+                    copies.erase(std::remove_if(copies.begin(), copies.end(), [&](const PhiCopy& copy) {
+                        return copy.destination == iv.result;
+                    }), copies.end());
+                    if (copies.empty()) phiEdges.erase(edge);
+                }
+                // The eliminated latch-only values no longer occupy a working
+                // register or contribute an unnecessary callee save.
+                allocatedRegisters.erase(iv.result); allocatedRegisters.erase(inc.result);
+            }
+        }
+        // Conditional-call selection makes these three blocks one effective
+        // body. Countdown scheduling has already remapped every index test.
+        // Protect ECX in this body only, not throughout enclosing/nested code.
+        for (const auto& [h, conditional] : conditionalCalls) {
+            auto latch = conditional.join;
+            if (!h || latch != h+2 || latch+1 >= f.blocks.size() ||
+                cfg.predecessors[h] != std::set<size_t>{h-1,latch} || cfg.successors[h-1] != std::set<size_t>{h}) continue;
+            const auto& head = f.blocks[h]; const auto& code = f.blocks[latch].instructions;
+            if (code.size() != 4 || std::count_if(head.instructions.begin(),head.instructions.end(),[](const IRInstruction& i) { return i.opcode == "phi"; }) != 1) continue;
+            const auto& dec = code[0]; const auto& cmp = code[1]; const auto& truth = code[2]; const auto& branch = code[3];
+            if (dec.opcode != "binary.-" || dec.operands.size() != 2 || dec.operands[1] != "1" ||
+                (dec.type.name != "int32" && dec.type.name != "uint32") || !definitions.count(dec.operands[0]) ||
+                cmp.opcode != "compare.!=<"+dec.type.name+">" || cmp.operands != std::vector<std::string>{dec.result,"0"} ||
+                truth.opcode != "truth<int32>" || truth.operands != std::vector<std::string>{cmp.result} ||
+                uses[cmp.result] != 1 || uses[truth.result] != 1 ||
+                branch.opcode != "br_if" || branch.operands != std::vector<std::string>{truth.result,head.label,f.blocks[latch+1].label} ||
+                phiEdges.count({latch,branch.operands[2]})) continue;
+            const auto& iv = *definitions.at(dec.operands[0]);
+            if (iv.opcode != "phi" || iv.type != dec.type || iv.operands.size() != 2 ||
+                std::none_of(head.instructions.begin(),head.instructions.end(),[&](const IRInstruction& i) { return &i == &iv; })) continue;
+            std::string count; bool back = false, safe = true;
+            for (const auto& input : iv.operands) {
+                auto [v,p] = phiInput(input);
+                if (p == f.blocks[h-1].label && !v.empty() && v.find_first_not_of("0123456789") == std::string::npos) count = v;
+                if (p == f.blocks[latch].label && v == dec.result) back = true;
+            }
+            if (count.empty() || count == "0" || !back || std::stoull(count) > (iv.type.name == "int32" ? uint64_t(INT32_MAX) : uint64_t(UINT32_MAX))) continue;
+            for (size_t b = 0; b < f.blocks.size(); ++b) for (const auto& i : f.blocks[b].instructions) {
+                if (b == h && i.opcode != "phi") continue;
+                if (&i == &iv || &i == &dec || &i == &cmp) continue;
+                for (const auto& v : irValueUses(i)) if (v == iv.result || v == dec.result) safe = false;
+            }
+            if (!safe) continue;
+            countdownValues.insert(iv.result); countdownValues.insert(dec.result);
+            allocatedRegisters.erase(iv.result); allocatedRegisters.erase(dec.result);
+            registerResults.erase(iv.result); registerResults.erase(dec.result);
+            counterEntries[h] = count; counterBlocks.insert(h); counterBlocks.insert(latch);
+            countedLoops[latch] = CountedLoop{};
+            selectedInstructions.insert({latch,0}); selectedInstructions.insert({latch,1}); selectedInstructions.insert({latch,2});
+            for (auto edge = phiEdges.begin(); edge != phiEdges.end();) {
+                if (edge->first.second != head.label) { ++edge; continue; }
+                auto& copies = edge->second.copies;
+                copies.erase(std::remove_if(copies.begin(),copies.end(),[&](const PhiCopy& p) { return p.destination == iv.result; }),copies.end());
+                if (copies.empty()) edge = phiEdges.erase(edge); else ++edge;
+            }
         }
         // A symbol's address is invariant; its contents are not. Never turn
         // a load of a mutable pointer into an invariant value.
@@ -1851,8 +2060,11 @@ struct Lowering {
             for (const auto& item : allocatedRegisters) if (item.second == "si") arrayBase.clear();
         }
     }
-    void buildFunctionPlan(const IRFunction& f, size_t registerCount, bool optimizeLoops = false) {
+    void buildFunctionPlan(const IRFunction& f, size_t registerCount, bool optimizeLoops = false, bool recolor = false,
+                           bool colorCached = false) {
         loopPlan = optimizeLoops;
+        recolorPlan = recolor;
+        countdownValues.clear();
         allocatedRegisters.clear();
         coalescedSlots.clear();
         location = f.location;
@@ -1860,9 +2072,14 @@ struct Lowering {
         if (found == c.frames.end()) fail("function is missing frame layout");
         frame = &found->second;
         // Prefix is based solely on the function's module index, independent of source spelling.
-        prefix = "TKY_F" + std::to_string(size_t(&f - c.ir.functions.data()));
+        auto moduleFunction = std::find_if(c.ir.functions.begin(), c.ir.functions.end(), [&](const IRFunction& item) { return item.name == f.name; });
+        prefix = "TKY_F" + std::to_string(size_t(moduleFunction - c.ir.functions.begin()));
         lastFile.clear(); lastLine = 0; occurrences.clear(); auxiliary = 0; blocks.clear();
         preparePhi(f); prepareOperands(f);
+        // A small split/recolor alternative lets one-use accumulator chains
+        // join a persistent two-address group rather than force a later move.
+        // The ordinary cache candidate is retained and whole-plan priced.
+        if (colorCached) registerResults.clear();
         allocateRegisters(f, registerCount);
         coalescePhiSlots(f);
         forwardRight(f);
@@ -1870,6 +2087,7 @@ struct Lowering {
         prepareLoopPlan(f);
         scratch.beginFunction();
         for (const auto& [value, reg] : allocatedRegisters) { (void)value; scratch.reserve(reg); }
+        activeCounter = false;
         planning = &(plans[f.name] = FunctionAssemblyPlan{});
         if (!arrayBase.empty()) {
             scratch.reserve(baseRegister);
@@ -1878,7 +2096,7 @@ struct Lowering {
         for (const auto& p : frame->parameters) {
             auto reg = allocatedRegisters.find(p.name);
             if (reg == allocatedRegisters.end()) continue;
-            scratch.beginOperation(); line("mov " + reg->second + ", " + memoryAt(p.offset));
+            beginOperation(); line("mov " + reg->second + ", " + memoryAt(p.offset));
             normalize(p.type, reg->second);
         }
         for (size_t i = 0; i < f.blocks.size(); ++i) {
@@ -1889,6 +2107,8 @@ struct Lowering {
             cachedValue.clear();
             zeroFlagValue.clear();
             auto counted = countedLoops.find(bi);
+            activeCounter = counted != countedLoops.end() || counterBlocks.count(bi);
+            if (auto entry = counterEntries.find(bi); entry != counterEntries.end()) line("mov ecx, " + entry->second);
             if (counted != countedLoops.end()) {
                 // This is the unique fallthrough from the preheader. The
                 // backedge targets the label below, bypassing initialization.
@@ -1904,7 +2124,7 @@ struct Lowering {
             for (size_t ii = 0; ii < f.blocks[bi].instructions.size(); ++ii) {
                 const auto& ins = f.blocks[bi].instructions[ii]; location = ins.location;
                 if (deadValues.count(&ins) || immediateValues.count(ins.result) || parameterStores.count({bi, ii}) || selectedInstructions.count({bi, ii}) || addresses.count(ins.result)) continue;
-                scratch.beginOperation();
+                beginOperation();
                 if (counted != countedLoops.end()) scratch.write("ecx");
                 if (!cachedValue.empty()) accumulator();
                 nextCachedValue.clear();
@@ -1918,8 +2138,9 @@ struct Lowering {
                 cachedValue = nextCachedValue;
             }
         }
-        cachedValue.clear();
+        cachedValue.clear(); activeCounter = false;
         emitPhiEdges();
+        if (c.optimization == OptimizationLevel::O1) planning->simplifyCopies();
         for (const auto& reg : ScratchRegisters::order)
             if (scratch.modified().count(reg)) planning->modifiedRegisters.push_back(reg);
         for (const auto& entry : planning->body) {
@@ -1997,8 +2218,8 @@ struct Lowering {
         if (!eligible || instructions > 256 || f.blocks.size() > 64 || c.errors.hasFailed()) return;
         auto best = plans.at(f.name); auto cost = allocationCost(f);
         bool colored = !allocatedRegisters.empty();
-        auto consider = [&](size_t count, bool loops) {
-            try { buildFunctionPlan(f, count, loops); }
+        auto consider = [&](size_t count, bool loops, bool recolor = false, bool colorCached = false) {
+            try { buildFunctionPlan(f, count, loops, recolor, colorCached); }
             catch (const ScratchExhausted&) {
                 // Optional colors/counters must never turn a valid baseline
                 // plan into a compilation error under register pressure.
@@ -2015,12 +2236,101 @@ struct Lowering {
             if (i.opcode == "zero") hot = true;
             // Keep enough scratch for aggregate transfers and signed helpers.
             if (aggregate(i.type) || i.opcode == "binary./" || i.opcode == "binary.%" ||
-                i.opcode == "binary.>>" || i.opcode == "pointer_diff" || i.opcode == "call") wide = false;
+                (i.opcode == "binary.>>" && i.type.name == "int32" && !integerRanges->nonnegative(i.operands[0])) ||
+                i.opcode == "pointer_diff" || i.opcode == "call") wide = false;
         }
         if (hot && compilerControlled.count(f.name)) {
             consider(3, true);
             if (colored) consider(2, true);
             if (wide && colored) { consider(4, false); consider(4, true); }
+        }
+        if (colored) {
+            consider(3, false, true);
+            if (hot && compilerControlled.count(f.name)) consider(3, true, true);
+            if (hot && compilerControlled.count(f.name)) consider(3, true, true, true);
+            if (wide && compilerControlled.count(f.name)) consider(4, true, true, true);
+        }
+        if (hot && compilerControlled.count(f.name)) {
+            auto countdown = f;
+            if (irCountdownConditionalLoops(countdown)) {
+                allocationLiveness.emplace(countdown);
+                for (size_t count : {size_t(2),size_t(3)}) {
+                    try {
+                        buildFunctionPlan(countdown,count,true,true);
+                        auto candidate = allocationCost(countdown);
+                        if (candidate < cost) { best = plans.at(f.name); cost = candidate; }
+                    } catch (const ScratchExhausted&) { planning = nullptr; cachedValue.clear(); nextCachedValue.clear(); selectedValues.clear(); }
+                }
+                allocationLiveness.emplace(f);
+            }
+            auto associated = f;
+            if (irReassociateWrappingReductions(associated)) {
+                allocationLiveness.emplace(associated);
+                for (size_t count : {size_t(2), size_t(3), size_t(4)}) {
+                    if (count == 4 && !wide) continue;
+                    try {
+                        buildFunctionPlan(associated, count, true, true);
+                        auto candidate = allocationCost(associated);
+                        if (candidate < cost) { best = plans.at(f.name); cost = candidate; }
+                    } catch (const ScratchExhausted&) { planning = nullptr; cachedValue.clear(); nextCachedValue.clear(); selectedValues.clear(); }
+                }
+                allocationLiveness.emplace(f);
+            }
+        }
+        // Pointer updates are a scheduling alternative, not a mandatory IR
+        // rewrite: extending an old pointer's lifetime can lose under pressure.
+        // Recompute interference for the alternative and price its whole plan.
+        if (hot && compilerControlled.count(f.name)) {
+            auto scheduled = f;
+            bool changed = irScheduleLoopRecurrences(scheduled);
+            changed = irReassociateWrappingReductions(scheduled) || changed;
+            for (auto& b : scheduled.blocks) for (size_t k = 0; k + 1 < b.instructions.size(); ++k) {
+                auto update = b.instructions[k];
+                if (update.opcode != "field_addr" || update.operands.size() != 2 ||
+                    update.operands[1].empty() || update.operands[1].find_first_not_of("0123456789") != std::string::npos) continue;
+                size_t last = k; std::set<std::string> old {update.operands[0]};
+                for (size_t j = k + 1; j + 1 < b.instructions.size(); ++j) {
+                    const auto& use = b.instructions[j];
+                    if (use.opcode == "call" || use.opcode == "call_raw" || use.opcode == "asm" || use.opcode == "asm_read") break;
+                    auto values = irValueUses(use);
+                    if (std::find(values.begin(), values.end(), update.result) != values.end()) break;
+                    bool readsOld = std::any_of(values.begin(), values.end(), [&](const std::string& v) { return old.count(v); });
+                    if (readsOld) {
+                        last = j;
+                        // Delay the pure pointer step through the loaded
+                        // value's consumer too. This leaves each original read
+                        // adjacent to its ALU and never changes read order.
+                        if (irPure(use) || use.opcode == "load") old.insert(use.result);
+                    }
+                }
+                if (last > k) {
+                    b.instructions.erase(b.instructions.begin() + k);
+                    b.instructions.insert(b.instructions.begin() + last, std::move(update)); changed = true;
+                }
+            }
+            if (changed) {
+                allocationLiveness.emplace(scheduled);
+                for (size_t count : {size_t(2), size_t(3), size_t(4)}) {
+                    if (count == 4 && !wide) continue;
+                    try {
+                        buildFunctionPlan(scheduled, count, true, true);
+                        // New plan-private recurrences must stay in registers.
+                        // The public function's frame is laid out from its IR;
+                        // never accept a speculative spill with no typed slot.
+                        bool representable = true;
+                        for (const auto& object : plans.at(f.name).frameObjects) {
+                            bool known = object == "$phi.copy";
+                            for (const auto& b : f.blocks) for (const auto& i : b.instructions)
+                                known |= i.result == object || (i.opcode == "materialize" && i.result+"$object" == object);
+                            for (const auto& p : f.parameters) known |= p.first == object;
+                            representable &= known;
+                        }
+                        if (!representable) continue;
+                        auto candidate = allocationCost(scheduled);
+                        if (candidate < cost) { best = plans.at(f.name); cost = candidate; }
+                    } catch (const ScratchExhausted&) { planning = nullptr; cachedValue.clear(); nextCachedValue.clear(); selectedValues.clear(); }
+                }
+            }
         }
         plans[f.name] = std::move(best);
     }
@@ -2244,6 +2554,30 @@ struct Lowering {
         }
         frame = nullptr;
         if (!FrameLayoutPass{}.run(c, options)) return;
+        if (c.optimization == OptimizationLevel::O1) {
+            // Physical reuse is known only after materialization and save sets
+            // have been laid out. Always retry from the valid logical plan.
+            // Bound the fixed point; on oscillation retain that original plan.
+            const auto logicalPlans = plans;
+            bool stable = false;
+            for (unsigned round = 0; round < 3; ++round) {
+                auto nextPlans = logicalPlans;
+                bool same = true;
+                for (auto& [name, plan] : nextPlans) {
+                    plan.simplifyCopies(&c.frames.at(name));
+                    same &= plan.frameObjects == plans.at(name).frameObjects;
+                }
+                plans = std::move(nextPlans);
+                for (const auto& [name, plan] : plans) options.materializedValues[name] = plan.frameObjects;
+                if (same) { stable = true; break; }
+                if (!FrameLayoutPass{}.run(c, options)) return;
+            }
+            if (!stable) {
+                plans = logicalPlans;
+                for (const auto& [name, plan] : plans) options.materializedValues[name] = plan.frameObjects;
+                if (!FrameLayoutPass{}.run(c, options)) return;
+            }
+        }
         if (c.objectOutput) { emitObjectLayout(); return; }
         std::string alignment = "1";
         size_t globalAssembly = 0;

@@ -610,6 +610,20 @@ bool combineInstructions(IRFunction& f) {
 bool simplifyRanges(IRFunction& f) {
     IRIntegerRanges ranges(f); bool changed = false;
     for (auto& b : f.blocks) for (auto& i : b.instructions) {
+        // Do this in IR, before CSE/LICM: repeated signed operations can then
+        // share and hoist their shifts/masks. Negative rounding stays untouched.
+        if (i.type.name == "int32" && i.operands.size() == 2 && ranges.nonnegative(i.operands[0]) &&
+            (i.opcode == "binary./" || i.opcode == "binary.%")) {
+            auto divisor = number(i.operands[1]);
+            if (divisor && *divisor && *divisor <= INT32_MAX && !(*divisor & (*divisor - 1))) {
+                if (i.opcode == "binary.%") { i.opcode = "binary.&"; i.operands[1] = std::to_string(*divisor - 1); }
+                else {
+                    unsigned shift = 0; for (auto n = *divisor; n > 1; n >>= 1) ++shift;
+                    i.opcode = "binary.>>"; i.operands[1] = std::to_string(shift);
+                }
+                changed = true;
+            }
+        }
         if (i.opcode.find("compare.") != 0 || !typedInteger(i.opcode) || i.operands.size() != 2) continue;
         auto a = ranges.get(i.operands[0]), z = ranges.get(i.operands[1]);
         bool sign = typed(i.opcode) == "int32";
@@ -1250,8 +1264,9 @@ void hoistLoads(IRFunction& f, const CompilerContext& c) {
         return;
     }
 }
-void reduceLoopAddresses(IRFunction& f, size_t& next, bool scalarRecurrences = true) {
+void reduceLoopAddresses(IRFunction& f, size_t& next, bool scalarRecurrences = true, bool reuseInductionsOnly = false) {
     IRControlFlow cfg(f);
+    IRIntegerRanges recurrenceRanges(f);
     std::map<std::string, std::pair<size_t, IRInstruction>> definitions;
     Names arguments;
     for (const auto& p : f.parameters) arguments.insert(p.first);
@@ -1285,7 +1300,9 @@ void reduceLoopAddresses(IRFunction& f, size_t& next, bool scalarRecurrences = t
                 increment.operands.size() != 2 || increment.operands[0] != induction.result || !number(increment.operands[1])) continue;
             auto step = *number(increment.operands[1]);
             if (increment.opcode == "sub" || increment.opcode == "binary.-") step = 0u - step;
+            bool scaledInduction = false;
             for (auto b : loop) {
+                if (scaledInduction) break;
                 auto original = f.blocks[b].instructions;
                 for (const auto& address : original) {
                     bool pointer = address.opcode == "element_addr";
@@ -1299,7 +1316,8 @@ void reduceLoopAddresses(IRFunction& f, size_t& next, bool scalarRecurrences = t
                     // A recurrence adds a live value. With several existing
                     // loop-carried values it commonly replaces a native multiply
                     // with spills/edge moves, increasing both size and work.
-                    if (!pointer && std::count_if(f.blocks[header].instructions.begin(), f.blocks[header].instructions.end(), [](const IRInstruction& i) { return i.opcode == "phi"; }) > 1) continue;
+                    auto carried = std::count_if(f.blocks[header].instructions.begin(), f.blocks[header].instructions.end(), [](const IRInstruction& i) { return i.opcode == "phi"; });
+                    if (!pointer && reuseInductionsOnly && carried <= 1) continue;
                     auto index = pointer ? 1u : 0u, scale = pointer ? 2u : 1u;
                     if (address.operands.size() <= scale || address.operands[index] != induction.result || !number(address.operands[scale])) continue;
                     auto stride = *number(address.operands[scale]);
@@ -1307,6 +1325,43 @@ void reduceLoopAddresses(IRFunction& f, size_t& next, bool scalarRecurrences = t
                     // Scales 1/2/4 already fit TKY's memory operand. A recurrence
                     // is useful for packed structures whose stride needs a multiply.
                     if (!stride || stride == 1 || (pointer && (stride == 2 || stride == 4))) continue;
+                    if (!pointer && carried > 1) {
+                        // Under pressure, replace rather than add an induction.
+                        // Its only data use must be this scale; all other uses
+                        // are a positive finite unit-step bound and backedge.
+                        // Restrict to nonwrapping scaled domains so comparisons
+                        // and the zero-trip edge keep exactly their old meaning.
+                        auto start = number(initial); bool safe = start && step == 1;
+                        uint64_t limit = induction.type.name == "int32" ? uint64_t(INT32_MAX) : uint64_t(UINT32_MAX);
+                        std::set<std::string> comparisons;
+                        uint32_t bound = 0;
+                        for (const auto& block : f.blocks) for (const auto& use : block.instructions) {
+                            for (const auto& value : irValueUses(use)) if (value == induction.result || value == update) {
+                                if (use.result == address.result || use.result == update || use.result == induction.result) continue;
+                                if (loop.count(cfg.indices.at(block.label)) && use.opcode == "compare.<<" + induction.type.name + ">" &&
+                                    use.operands.size() == 2 && use.operands[0] == value && number(use.operands[1])) {
+                                    auto n = *number(use.operands[1]);
+                                    if (!n || (bound && n != bound)) safe = false;
+                                    bound = n; comparisons.insert(use.result);
+                                } else safe = false;
+                            }
+                        }
+                        if (!safe || !bound || *start >= bound || uint64_t(bound) * stride > limit ||
+                            recurrenceRanges.get(induction.result).second > bound || recurrenceRanges.get(update).second > bound) continue;
+                        // This branch carries no new live range or entry/exit
+                        // copies. Repeated scales with additional data uses stay
+                        // on the existing path instead of guessing pressure.
+                        for (auto& block : f.blocks) for (auto& use : block.instructions) {
+                            if (use.result == induction.result) for (auto& input : use.operands) {
+                                auto [v,p] = irPhiInput(input);
+                                if (cfg.indices.at(p) == pre) input = "[" + std::to_string(*start * stride) + ", " + p + "]";
+                            }
+                            if (use.result == update) { use.opcode = "binary.+"; use.operands[1] = std::to_string(stride); }
+                            if (comparisons.count(use.result)) use.operands[1] = std::to_string(bound * stride);
+                        }
+                        replacements[address.result] = induction.result;
+                        scaledInduction = true; break;
+                    }
                     if (pointer) {
                         auto base = address.operands[0]; auto d = definitions.find(base);
                         if (d != definitions.end() && !cfg.dominators[pre].count(d->second.first)) continue;
@@ -1366,6 +1421,7 @@ void shareAffineAddresses(IRFunction& f) {
         } else entries.push_back({b, k, i.result, i.type, offset});
     }
 }
+#include "PrivateMemory.inc"
 }
 
 std::pair<std::string, std::string> irPhiInput(const std::string& text) {
@@ -1401,6 +1457,244 @@ bool irPure(const IRInstruction& i) {
         auto s = op.substr(7); return s == "+" || s == "-" || s == "*" || s == "&" || s == "|" || s == "^" || s == "<<" || s == ">>";
     }
     return typedInteger(op) && (op.find("cast<") == 0 || op.find("compare.") == 0 || op.find("truth<") == 0 || op.find("logical_not<") == 0);
+}
+bool irReassociateWrappingReductions(IRFunction& f) {
+    std::map<std::string, size_t> uses;
+    for (const auto& b : f.blocks) for (const auto& i : b.instructions)
+        for (const auto& v : irValueUses(i)) ++uses[v];
+    bool changed = false;
+    auto addition = [](const IRInstruction& i) {
+        return (i.opcode == "add" || i.opcode == "binary.+") && i.operands.size() == 2 &&
+            i.type.kind == Type::Kind::Value && (i.type.name == "int32" || i.type.name == "uint32");
+    };
+    for (auto& b : f.blocks) for (size_t k = 1; k < b.instructions.size(); ++k) {
+        auto& outer = b.instructions[k]; auto& inner = b.instructions[k-1];
+        if (!addition(outer) || !addition(inner) || inner.type != outer.type ||
+            outer.operands[1] != inner.result || uses[inner.result] != 1) continue;
+        auto phi = std::find_if(b.instructions.begin(), b.instructions.begin() + k-1, [&](const IRInstruction& i) {
+            return i.result == outer.operands[0] && i.opcode == "phi" && i.type == outer.type;
+        });
+        if (phi == b.instructions.begin() + k-1) continue;
+        bool backedge = false;
+        for (const auto& input : phi->operands) {
+            auto [v, label] = irPhiInput(input);
+            backedge |= v == outer.result && label == b.label;
+        }
+        if (!backedge) continue;
+        auto x = inner.operands[0], y = inner.operands[1], acc = outer.operands[0];
+        inner.operands = {acc, x}; outer.operands = {inner.result, y};
+        // Move only a nontrapping addition, never its loads. Expose two ordered
+        // memory-source operations when x's existing load has exactly one use.
+        auto load = std::find_if(phi + 1, b.instructions.begin() + k-1, [&](const IRInstruction& i) {
+            return i.result == x && i.opcode == "load" && i.type == inner.type && uses[x] == 1;
+        });
+        if (load != b.instructions.begin() + k-1) {
+            size_t position = size_t(load - b.instructions.begin()) + 1;
+            bool safe = true;
+            for (size_t n = position; n + 1 < k; ++n)
+                safe &= irPure(b.instructions[n]) || b.instructions[n].opcode == "load";
+            if (safe) {
+                auto partial = inner;
+                b.instructions.erase(b.instructions.begin() + k-1);
+                b.instructions.insert(b.instructions.begin() + position, std::move(partial));
+            }
+        }
+        changed = true;
+    }
+    // Reuse an already evaluated neighbor index as the latch update. This
+    // preserves modular arithmetic and read order and exposes an in-place
+    // advance between the two loads, instead of a displacement on the second.
+    for (auto& b : f.blocks) for (size_t k = 1; k < b.instructions.size(); ++k) {
+        const auto early = b.instructions[k];
+        if (!addition(early) || !number(early.operands[1])) continue;
+        auto late = std::find_if(b.instructions.begin() + k + 1, b.instructions.end(), [&](const IRInstruction& i) {
+            return addition(i) && i.type == early.type && i.operands == early.operands;
+        });
+        if (late == b.instructions.end()) continue;
+        auto first = std::find_if(b.instructions.begin(), b.instructions.begin() + k, [&](const IRInstruction& i) {
+            return i.opcode == "element_addr" && i.operands.size() == 3 && i.operands[1] == early.operands[0] &&
+                (i.operands[2] == "1" || i.operands[2] == "2" || i.operands[2] == "4");
+        });
+        if (first == b.instructions.begin() + k) continue;
+        auto second = std::find_if(b.instructions.begin() + k + 1, late, [&](const IRInstruction& i) {
+            return i.opcode == "element_addr" && i.operands.size() == 3 && i.operands[1] == early.result &&
+                i.operands[0] == first->operands[0] && i.operands[2] == first->operands[2];
+        });
+        if (second == late) continue;
+        bool deadOld = true;
+        for (const auto& block : f.blocks) for (size_t n = 0; n < block.instructions.size(); ++n) {
+            const auto& i = block.instructions[n];
+            if (&block == &b && (n <= k || &i == &*late)) continue;
+            for (const auto& v : irValueUses(i)) if (v == early.operands[0]) deadOld = false;
+        }
+        if (!deadOld) continue;
+        auto old = late->result;
+        b.instructions.erase(late);
+        rewrite(f, Replacements{{old, early.result}});
+        changed = true;
+    }
+    return changed;
+}
+bool irScheduleLoopRecurrences(IRFunction& f) {
+    IRControlFlow cfg(f);
+    std::map<std::string,std::pair<size_t,IRInstruction>> defs;
+    for (size_t b = 0; b < f.blocks.size(); ++b) for (const auto& i : f.blocks[b].instructions)
+        if (!i.result.empty()) defs[i.result] = {b,i};
+    size_t serial = 0;
+    auto fresh = [&]() { std::string name; do { name = "%schedule" + std::to_string(serial++); } while (defs.count(name)); return name; };
+    for (size_t h = 1; h < f.blocks.size(); ++h) {
+        if (!cfg.successors[h].count(h) || cfg.predecessors[h].size() != 2) continue;
+        size_t pre = h;
+        for (auto p : cfg.predecessors[h]) if (p != h && cfg.successors[p] == std::set<size_t>{h}) pre = p;
+        if (pre == h) continue;
+        const auto original = f.blocks[h].instructions;
+        for (const auto& iv : original) {
+            if (iv.opcode != "phi" || iv.operands.size() != 2 || iv.type.kind != Type::Kind::Value ||
+                (iv.type.name != "int32" && iv.type.name != "uint32")) continue;
+            std::string initial, update;
+            for (const auto& input : iv.operands) { auto [v,p] = irPhiInput(input); (p == f.blocks[h].label ? update : initial) = v; }
+            if (!number(initial) || !defs.count(update) || defs.at(update).first != h) continue;
+            const auto& inc = defs.at(update).second;
+            if ((inc.opcode != "add" && inc.opcode != "binary.+") || inc.operands.size() != 2 ||
+                inc.operands[0] != iv.result || !number(inc.operands[1]) || !*number(inc.operands[1])) continue;
+            auto invariant = [&](const std::string& value) {
+                auto d = defs.find(value);
+                return d == defs.end() ? value.empty() || value[0] != '%' ||
+                    std::any_of(f.parameters.begin(),f.parameters.end(),[&](const auto& p) { return p.first == value; }) :
+                    cfg.dominators[pre].count(d->second.first) != 0;
+            };
+            for (const auto& expression : original) {
+                bool pointer = expression.opcode == "element_addr" && expression.operands.size() == 3 && expression.type.kind == Type::Kind::Pointer;
+                bool sum = (expression.opcode == "binary.+" || expression.opcode == "add") && expression.operands.size() == 2 && expression.type == iv.type;
+                if (expression.result == update) continue;
+                uint32_t offset = 0, stride = 0; std::string base;
+                if (pointer) {
+                    if (!number(expression.operands[2])) continue;
+                    stride = *number(expression.operands[2]);
+                    if (!stride || stride == 1 || stride == 2 || stride == 4) continue;
+                    auto index = expression.operands[1];
+                    for (unsigned depth = 0; index != iv.result && depth < 8 && defs.count(index); ++depth) {
+                        const auto& i = defs.at(index).second;
+                        if ((i.opcode != "add" && i.opcode != "binary.+") || i.type != iv.type || i.operands.size() != 2 || !number(i.operands[1])) break;
+                        offset += *number(i.operands[1]); index = i.operands[0];
+                    }
+                    if (index != iv.result) continue;
+                    base = expression.operands[0];
+                } else if (sum) {
+                    if (expression.operands[0] == iv.result) base = expression.operands[1];
+                    else if (expression.operands[1] == iv.result) base = expression.operands[0];
+                    else continue;
+                    if (number(base)) continue;
+                    // Sole data use of i; keep the old latch as an independent
+                    // exact-trip counter, which counted selection can eliminate.
+                    bool safe = true, bounded = false;
+                    for (const auto& b : f.blocks) for (const auto& use : b.instructions) for (const auto& v : irValueUses(use))
+                        if (v == iv.result || v == update) {
+                            if (use.result == expression.result || use.result == iv.result || use.result == update) continue;
+                            if (use.opcode == "compare.<<"+iv.type.name+">" && use.operands[0] == update && number(use.operands[1]) &&
+                                *number(use.operands[1]) > *number(initial) &&
+                                uint64_t(*number(use.operands[1])) + *number(inc.operands[1]) - 1 <=
+                                    (iv.type.name == "int32" ? uint64_t(INT32_MAX) : uint64_t(UINT32_MAX))) bounded = true;
+                            else safe = false;
+                        }
+                    if (!safe || !bounded || initial != "0") continue;
+                    stride = 1;
+                } else continue;
+                if (!invariant(base)) continue;
+                auto first = fresh(), phi = fresh(), following = fresh();
+                auto start = expression; start.result = first;
+                if (pointer) start.operands = {base,std::to_string(*number(initial)+offset),std::to_string(stride)};
+                else start.operands = {base,initial};
+                IRInstruction carry{phi,"phi",expression.type,{"["+first+", "+f.blocks[pre].label+"]","["+following+", "+f.blocks[h].label+"]"},expression.location};
+                IRInstruction advance{following,pointer ? "field_addr" : "binary.+",expression.type,
+                    {phi,std::to_string(*number(inc.operands[1])*stride)},expression.location};
+                auto& preCode = f.blocks[pre].instructions; preCode.insert(preCode.end()-1,std::move(start));
+                auto& code = f.blocks[h].instructions;
+                code.erase(std::remove_if(code.begin(),code.end(),[&](const IRInstruction& i) { return i.result == expression.result; }),code.end());
+                code.insert(code.begin(),std::move(carry));
+                // Before the latch's CMP/truth/branch, after all ordered reads.
+                auto position = code.size() >= 3 ? code.end()-3 : code.end()-1;
+                code.insert(position,std::move(advance));
+                rewrite(f,Replacements{{expression.result,phi}});
+                for (unsigned n = 0; n < 4; ++n) { bool changed = simplify(f); changed = eliminateDead(f) || changed; if (!changed) break; }
+                hoist(f); // Nontrapping invariant pointer setup may leave outer loops too.
+                return true; // Rebuild proofs/liveness before any further trial.
+            }
+        }
+    }
+    return false;
+}
+bool irCountdownConditionalLoops(IRFunction& f) {
+    IRControlFlow cfg(f); bool changed = false;
+    for (size_t h = 1; h + 3 < f.blocks.size(); ++h) {
+        auto& head = f.blocks[h]; auto& call = f.blocks[h+1]; auto& latch = f.blocks[h+2];
+        const auto& pre = f.blocks[h-1];
+        if (cfg.predecessors[h] != std::set<size_t>{h-1,h+2} || cfg.predecessors[h+1] != std::set<size_t>{h} ||
+            cfg.predecessors[h+2] != std::set<size_t>{h,h+1} || cfg.successors[h-1] != std::set<size_t>{h} ||
+            call.instructions.size() != 2 || call.instructions[0].opcode != "call" ||
+            !call.instructions[0].callArguments.empty() || !call.instructions[0].result.empty() ||
+            latch.instructions.size() != 4) continue;
+        auto& inc = latch.instructions[0]; auto& cmp = latch.instructions[1];
+        auto& truth = latch.instructions[2]; const auto& branch = latch.instructions[3];
+        if ((inc.opcode != "add" && inc.opcode != "binary.+") || inc.operands.size() != 2 || inc.operands[1] != "1" ||
+            inc.type.kind != Type::Kind::Value || (inc.type.name != "int32" && inc.type.name != "uint32") ||
+            cmp.opcode != "compare.<<" + inc.type.name + ">" || cmp.operands.size() != 2 || cmp.operands[0] != inc.result ||
+            !number(cmp.operands[1]) || truth.opcode != "truth<int32>" || truth.operands != std::vector<std::string>{cmp.result} ||
+            branch.opcode != "br_if" || branch.operands != std::vector<std::string>{truth.result,head.label,f.blocks[h+3].label}) continue;
+        auto n = *number(cmp.operands[1]);
+        if (!n || (inc.type.name == "int32" && n > INT32_MAX)) continue;
+        auto phi = std::find_if(head.instructions.begin(),head.instructions.end(),[&](const IRInstruction& i) { return i.result == inc.operands[0]; });
+        if (phi == head.instructions.end() || phi->opcode != "phi" || phi->type != inc.type || phi->operands.size() != 2 ||
+            std::count_if(head.instructions.begin(),head.instructions.end(),[](const IRInstruction& i) { return i.opcode == "phi"; }) != 1) continue;
+        bool zero = false, back = false;
+        for (const auto& input : phi->operands) {
+            auto [v,p] = irPhiInput(input); zero |= v == "0" && p == pre.label; back |= v == inc.result && p == latch.label;
+        }
+        if (!zero || !back) continue;
+        auto code = head.instructions; bool safe = true, dataUse = false;
+        for (auto& i : code) {
+            if (i.opcode == "phi" || i.opcode == "br_if") continue;
+            if (!irPure(i)) safe = false;
+            for (size_t operand = 0; operand < i.operands.size(); ++operand) if (i.operands[operand] == phi->result) {
+                dataUse = true;
+                bool equality = i.opcode == "compare.==<"+inc.type.name+">" || i.opcode == "compare.!=<"+inc.type.name+">";
+                if (equality && i.operands.size() == 2 && number(i.operands[1-operand]) && *number(i.operands[1-operand]) < n) {
+                    i.operands[1-operand] = std::to_string(n-*number(i.operands[1-operand]));
+                } else if (i.opcode == "binary.&" && operand == 0 && i.operands.size() == 2 && number(i.operands[1])) {
+                    auto mask = *number(i.operands[1]);
+                    if (!mask || mask == UINT32_MAX || ((mask+1)&mask)) { safe = false; continue; }
+                    size_t allConsumers = 0;
+                    for (const auto& block : f.blocks) for (const auto& use : block.instructions)
+                        for (const auto& value : irValueUses(use)) allConsumers += value == i.result;
+                    size_t consumers = 0;
+                    for (auto& use : code) for (size_t o = 0; o < use.operands.size(); ++o) if (use.operands[o] == i.result) {
+                        ++consumers;
+                        if ((use.opcode == "truth<"+inc.type.name+">" || use.opcode == "logical_not<"+inc.type.name+">") && use.operands.size() == 1) {
+                            use.opcode = std::string(use.opcode.find("truth<") == 0 ? "compare.!=<" : "compare.==<") + inc.type.name + ">";
+                            use.operands = {i.result,std::to_string(n&mask)};
+                        } else if ((use.opcode == "compare.==<"+inc.type.name+">" || use.opcode == "compare.!=<"+inc.type.name+">") &&
+                                   use.operands.size() == 2 && use.operands[1-o] == "0") use.operands[1-o] = std::to_string(n&mask);
+                        else safe = false;
+                    }
+                    if (consumers != 1 || allConsumers != 1) safe = false;
+                } else safe = false;
+            }
+        }
+        // Every original index and exit-value use must be accounted for. No
+        // data traversal, argument, nested induction or observed final i moves.
+        for (size_t b = 0; b < f.blocks.size(); ++b) for (const auto& i : f.blocks[b].instructions) {
+            if ((b == h && i.opcode != "phi") || &i == &inc || &i == &*phi) continue;
+            for (const auto& v : irValueUses(i)) if (v == phi->result || (v == inc.result && &i != &cmp)) safe = false;
+        }
+        if (!safe || !dataUse) continue;
+        for (auto& i : code) if (i.result == phi->result) for (auto& input : i.operands) {
+            auto [v,p] = irPhiInput(input); if (p == pre.label) input = "[" + std::to_string(n) + ", " + p + "]";
+        }
+        head.instructions = std::move(code);
+        inc.opcode = "binary.-"; cmp.opcode = "compare.!=<" + inc.type.name + ">"; cmp.operands[1] = "0";
+        changed = true;
+    }
+    return changed;
 }
 IRControlFlow::IRControlFlow(const IRFunction& f) {
     size_t n = f.blocks.size(); if (!n) throw std::runtime_error("function has no entry block");
@@ -1708,7 +2002,9 @@ bool OptimizationPass::run(CompilerContext& c) const {
                 if (!changed) break;
             }
             shareAffineAddresses(f); loopPreheaders(f, next); reduceLoopAddresses(f, next, false); hoist(f);
-            sinkUpdates(f); rotateLoops(f, next); loopPreheaders(f, next); hoistLoads(f, c);
+            sinkUpdates(f); rotateLoops(f, next); loopPreheaders(f, next);
+            foldAffineSums(f, next); // Closed forms precede optional strength reduction.
+            reduceLoopAddresses(f, next, true, true); hoistLoads(f, c);
             for (unsigned iteration = 0; iteration < 8; ++iteration) {
                 bool changed = simplify(f);
                 changed = eliminateDead(f) || changed;
@@ -1716,6 +2012,18 @@ bool OptimizationPass::run(CompilerContext& c) const {
             }
         }
         inlineDiamonds(c.ir, next);
+        auto effects = summarizeMemory(c);
+        for (auto& f : c.ir.functions) {
+            for (unsigned round = 0; round < 8 && elidePrivateCopies(f, c, effects); ++round) {}
+            for (unsigned round = 0; round < 4; ++round) {
+                bool changed = cleanPrivateInitializers(f, c, effects, next);
+                changed = forwardPrivateZeros(f, c, effects) || changed;
+                changed = simplify(f) || changed;
+                changed = eliminateDead(f) || changed;
+                changed = removeFiniteEmptyLoops(f) || changed;
+                if (!changed) break;
+            }
+        }
         for (auto& f : c.ir.functions) {
             foldAffineSums(f, next);
             for (unsigned round = 0; round < 8; ++round)

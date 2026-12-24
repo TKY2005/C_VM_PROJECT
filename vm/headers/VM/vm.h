@@ -11,7 +11,7 @@
 #include<stdint.h>
 #include<pthread.h>
 
-#define VM_VER "4.0.0b"
+#define VM_VER "4.0.1b"
 
 // ERRORS: < 0
 #define FILE_NOT_OPEN -1

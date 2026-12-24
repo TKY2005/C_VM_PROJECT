@@ -10,6 +10,11 @@ class CompilerContext;
 std::pair<std::string, std::string> irPhiInput(const std::string&);
 std::vector<std::string> irValueUses(const IRInstruction&);
 bool irPure(const IRInstruction&);
+// Optional wrapping reduction schedule; callers must reprice full lowering.
+bool irReassociateWrappingReductions(IRFunction&);
+// Caller separately proves compiler-controlled, preserving call effects.
+bool irCountdownConditionalLoops(IRFunction&);
+bool irScheduleLoopRecurrences(IRFunction&);
 struct IRControlFlow {
     std::map<std::string, size_t> indices;
     std::vector<std::set<size_t>> predecessors, successors, dominators;

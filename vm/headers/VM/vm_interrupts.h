@@ -21,6 +21,7 @@
 #define IC_COMMAND_DISABLEWAKEUP_VEC    10
 #define IC_COMMAND_ENABLEWAKEUP_ALL     11
 #define IC_COMMAND_ENABLEWAKEUP_VEC     12
+#define IC_COMMAND_ADD_INTERRUPT        13
 
 #define IC_ENABLED 1
 #define IC_DISABLED 0
@@ -59,6 +60,7 @@ int ic_cmd_disablewakeup_all(interrupt_controller* ic);
 int ic_cmd_diablewakeup_vec(interrupt_controller* ic);
 int ic_cmd_enablewakeup_all(interrupt_controller* ic);
 int ic_cmd_enablewakeup_vec(interrupt_controller* ic);
+int ic_cmd_add_interrupt(interrupt_controller* ic);
 
 int ic_read_data(interrupt_controller* ic, uint8_t* result);
 

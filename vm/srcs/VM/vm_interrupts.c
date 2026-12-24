@@ -156,6 +156,13 @@ int ic_cmd_enablewakeup_vec(interrupt_controller* ic) {
     return 0;
 }
 
+int ic_cmd_add_interrupt(interrupt_controller* ic) {
+    if (ic_lock() < 0) return -1;
+    queue_enqueue_back(ic->interrupt_queue, (void*) (uintptr_t) ic->data);
+    ic_unlock();
+    return 0;
+}
+
 int ic_run_command(interrupt_controller* ic, uint8_t command) {
     switch(command) {
 
@@ -202,6 +209,9 @@ int ic_run_command(interrupt_controller* ic, uint8_t command) {
         
         case IC_COMMAND_ENABLEWAKEUP_VEC:
             return ic_cmd_enablewakeup_vec(ic);
+
+        case IC_COMMAND_ADD_INTERRUPT:
+            return ic_cmd_add_interrupt(ic);
         default:
             return -1;
     }

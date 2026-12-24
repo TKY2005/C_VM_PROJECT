@@ -4,6 +4,93 @@
 #include<stdexcept>
 
 namespace tky {
+void FunctionAssemblyPlan::collectFrameObjects() {
+    frameObjects.clear();
+    for (const auto& entry : body) {
+        auto refs = entry.text.frameReferences();
+        frameObjects.insert(refs.begin(), refs.end());
+    }
+}
+void FunctionAssemblyPlan::simplifyCopies(const FrameLayout* physical) {
+    std::map<std::string, size_t> contents, pendingStores;
+    std::set<size_t> removed;
+    size_t token = 0;
+    // Resolve only compiler-owned non-addressable scalar temporaries. Offsets
+    // come from typed layout, never rendered BP operands. A new definition
+    // replaces the generation even when two SSA names reuse the same bytes.
+    auto key = [&](const std::string& storage) {
+        if (!physical || storage.find("$slot:") != 0) return storage;
+        const auto* slot = physical->findSlot(storage.substr(6));
+        if (!slot || slot->kind != FrameSlotKind::Temporary || slot->size != 4 || slot->allocationSize != 4)
+            return storage;
+        return std::string("$slot-range:") + std::to_string(slot->offset) + ":4";
+    };
+    auto identity = [&](const std::string& storage) {
+        auto found = contents.find(storage);
+        if (found == contents.end()) found = contents.emplace(storage, ++token).first;
+        return found->second;
+    };
+    for (size_t k = 0; k < body.size(); ++k) {
+        auto& entry = body[k];
+        if (entry.label && !entry.boundary) continue; // Source marker only.
+        if (!entry.copy) {
+            if (entry.effects) {
+                if (entry.operation && entry.operation->sourceStorage.find("$slot:") == 0) {
+                    auto& op = *entry.operation;
+                    auto source = key(op.sourceStorage);
+                    auto value = identity(source);
+                    bool forwarded = false;
+                    for (const auto& [storage, known] : contents) if (known == value && storage.find("$reg:") == 0) {
+                        op.sourceStorage = storage; op.source = storage.substr(5);
+                        entry.text = op.machine + " " + op.destination + ", " + op.source;
+                        forwarded = true; break;
+                    }
+                    if (!forwarded) pendingStores.erase(source);
+                }
+                for (const auto& reg : entry.effects->writes) contents.erase("$reg:" + reg);
+            } else { contents.clear(); pendingStores.clear(); }
+            continue;
+        }
+        auto& copy = *entry.copy;
+        auto source = key(copy.source), destination = key(copy.destination);
+        auto value = identity(source);
+        if (identity(destination) == value) { removed.insert(k); continue; }
+        // Reading a private slot makes its previous store necessary.
+        pendingStores.erase(source);
+        if (copy.destination.find("$slot:") == 0) {
+            auto old = pendingStores.find(destination);
+            if (old != pendingStores.end()) removed.insert(old->second);
+            pendingStores[destination] = k;
+        } else if (copy.source.find("$slot:") == 0) {
+            // Prefer an equivalent full register. Memory snapshots are never
+            // replaced by a fresh read of the original source object.
+            for (const auto& [storage, known] : contents) if (known == value && storage.find("$reg:") == 0) {
+                copy.source = storage; copy.sourceText = storage.substr(5);
+                entry.text = "mov " + copy.destinationText + ", " + copy.sourceText;
+                break;
+            }
+        }
+        contents[destination] = value;
+        if (contents.size() > 64) { contents.clear(); pendingStores.clear(); }
+    }
+    std::vector<AssemblyLine> kept;
+    for (size_t k = 0; k < body.size(); ++k) if (!removed.count(k)) kept.push_back(std::move(body[k]));
+    body = std::move(kept);
+    // Only unaddressable slots whose every reference is a typed full store can
+    // be dead globally. Never infer deadness from reaching a block boundary.
+    std::set<std::string> readSlots;
+    for (const auto& entry : body) {
+        auto refs = entry.text.frameReferences();
+        if (entry.copy && entry.copy->destination.find("$slot:") == 0)
+            refs.erase(entry.copy->destination.substr(6));
+        for (const auto& ref : refs) readSlots.insert(key("$slot:" + ref));
+    }
+    body.erase(std::remove_if(body.begin(), body.end(), [&](const AssemblyLine& entry) {
+        return entry.copy && entry.copy->destination.find("$slot:") == 0 &&
+            !readSlots.count(key(entry.copy->destination));
+    }), body.end());
+    collectFrameObjects();
+}
 AssemblyText AssemblyText::address(const std::string& slot) {
     AssemblyText text; text.fragments.push_back({Fragment::Kind::Address, slot}); return text;
 }
@@ -94,6 +181,20 @@ std::pair<size_t, size_t> AssemblyText::encodedCostEstimate() const {
 }
 
 const std::array<std::string, 8> ScratchRegisters::order {"eax", "ebx", "ecx", "edx", "eex", "efx", "si", "di"};
+std::optional<std::string> ScratchRegisters::root(const std::string& alias) {
+    for (size_t i = 0; i < order.size(); ++i) {
+        const auto& reg = order[i];
+        if (alias == reg || (i < 6 && (alias == reg.substr(1) ||
+            alias == std::string(1, reg[1]) + "l" || alias == std::string(1, reg[1]) + "h"))) return reg;
+    }
+    return {};
+}
+std::optional<std::string> ScratchRegisters::lowAlias(const std::string& reg, unsigned bytes) {
+    if (bytes == 4) return reg;
+    if ((bytes != 1 && bytes != 2) || reg.size() != 3 || reg[0] != 'e' || reg[2] != 'x' ||
+        reg[1] < 'a' || reg[1] > 'f') return {};
+    return std::string(1, reg[1]) + (bytes == 1 ? "l" : "x");
+}
 namespace {
 size_t registerIndex(const std::string& name) {
     for (size_t i = 0; i < ScratchRegisters::order.size(); ++i) {

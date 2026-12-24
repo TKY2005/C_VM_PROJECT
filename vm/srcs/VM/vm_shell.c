@@ -178,17 +178,24 @@ void vm_shell() {
 }
 
 void vm_debug_shell() {
+    int resume_timer = clock_timer_pause();
     uint8_t o; mem_read_byte(&vm_memory, vm_cpu->registers->PC + 1, &o);
     printf("PC = 0x%08X -> 0x%02X\n", vm_cpu->registers->PC + 1, o);
     while (reg_check_flag(vm_cpu->registers, FLG_T) != 0) {
         printf(">> ");
         char buff[2048] = {0};
-        fgets(buff, sizeof(buff), stdin);
-        buff[strlen(buff) - 1] = '\0';
+        if (fgets(buff, sizeof(buff), stdin) == NULL) {
+            reg_clear_flags(vm_cpu->registers, FLG_T);
+            vm_cpu->state->CPU_RUNNING = 0;
+            break;
+        }
+        buff[strcspn(buff, "\r\n")] = '\0';
         vm_run_shell_command(buff);
         printf("\n");
     }
     clock_reset();
+    if (resume_timer && clock_timer_resume() != 0)
+        CPU_fail(vm_cpu, "Unable to resume periodic timer after debugging.\n");
 }
 
 void vm_run_shell_command(char* command) {

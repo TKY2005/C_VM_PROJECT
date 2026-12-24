@@ -21,6 +21,12 @@ void* timer_tick_task(void* arg);
 
 pthread_t* clock_timer_start(uint64_t interval);
 void clock_timer_stop(pthread_t* timer_thread);
+// VM/CPU-thread lifecycle calls. Pause waits for any in-flight enqueue and
+// returns 1 only if it paused a running timer (0 if inactive/already paused).
+// Resume starts a fresh full interval; debugger wall time is not caught up.
+// It returns 0 on success/no-op, or -1 if a paused timer cannot be resumed.
+int clock_timer_pause(void);
+int clock_timer_resume(void);
 
 int clock_getinterval(uint32_t* result);
 

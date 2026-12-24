@@ -393,6 +393,7 @@ target_vm_timing_tests = $(exec_path_d)/vm_timing_tests$(comp_ext)
 test_vm_timing: compiler_dirs
 	$(CC) -O2 vm/tests/timing_tests.c $(filter-out $(wildcard ./*.c),$(SRCS)) -o $(target_vm_timing_tests)
 	$(target_vm_timing_tests)
+	$(PYTHON) vm/tests/debug_timer_tests.py "$(target_vm_timing_tests)"
 
 # Real disk worker, register ports and idle/in-flight shutdown, without a window.
 target_vm_disk_tests = $(exec_path_d)/vm_disk_tests$(comp_ext)

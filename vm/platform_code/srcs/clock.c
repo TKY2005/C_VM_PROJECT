@@ -20,12 +20,17 @@ static pthread_t sample_thread;
 static bool sample_thread_started;
 static bool sample_running;
 static bool timer_running;
+static bool timer_paused;
+static bool timer_enqueuing;
 static uint64_t sampled_ns;
 
 typedef struct timer_schedule {
     uint64_t period_ns;
     uint64_t deadline_ns;
 } timer_schedule;
+
+// Owned by the timer worker; all access is protected by sample_mutex.
+static timer_schedule* active_timer_schedule;
 
 static void* clock_sample_task(void* unused) {
     (void)unused;
@@ -85,12 +90,15 @@ uint64_t vm_clock_now_ns(void) {
 }
 
 void* timer_tick_task(void* arg) {
-    timer_schedule schedule = *(timer_schedule*)arg;
-    free(arg);
+    timer_schedule* schedule = arg;
 
     pthread_mutex_lock(&sample_mutex);
     while (timer_running && sample_running) {
-        int due = timer_deadline_advance(sampled_ns, schedule.period_ns, &schedule.deadline_ns);
+        if (timer_paused) {
+            pthread_cond_wait(&sample_updated, &sample_mutex);
+            continue;
+        }
+        int due = timer_deadline_advance(sampled_ns, schedule->period_ns, &schedule->deadline_ns);
         if (due < 0) {
             fprintf(stderr, "Timer deadline overflow.\n");
             timer_running = false;
@@ -100,14 +108,21 @@ void* timer_tick_task(void* arg) {
             pthread_cond_wait(&sample_updated, &sample_mutex);
             continue;
         }
+        // Pause must wait until this enqueue finishes, without holding the
+        // sample mutex across a call into the interrupt controller.
+        timer_enqueuing = true;
         pthread_mutex_unlock(&sample_mutex);
         int result = ic_interrupt_enqueue(&vm_ic, TIMER_INTERRUPT_VECTOR);
         pthread_mutex_lock(&sample_mutex);
+        timer_enqueuing = false;
+        pthread_cond_broadcast(&sample_updated);
         if (result < 0) {
             fprintf(stderr, "Unable to enqueue timer interrupt.\n");
             timer_running = false;
         }
     }
+    active_timer_schedule = NULL;
+    free(schedule);
     pthread_mutex_unlock(&sample_mutex);
     return NULL;
 }
@@ -144,10 +159,14 @@ pthread_t* clock_timer_start(uint64_t interval) {
     }
     schedule->deadline_ns = start_ns + schedule->period_ns;
     timer_running = true;
+    timer_paused = false;
+    timer_enqueuing = false;
+    active_timer_schedule = schedule;
     int result = pthread_create(thread, NULL, timer_tick_task, schedule);
     if (result != 0) {
         fprintf(stderr, "Unable to start timer thread (error %d).\n", result);
         timer_running = false;
+        active_timer_schedule = NULL;
         pthread_mutex_unlock(&sample_mutex);
         free(schedule);
         free(thread);
@@ -156,6 +175,39 @@ pthread_t* clock_timer_start(uint64_t interval) {
     timer_thread = thread;
     pthread_mutex_unlock(&sample_mutex);
     return thread;
+}
+
+int clock_timer_pause(void) {
+    pthread_mutex_lock(&sample_mutex);
+    if (!timer_running || active_timer_schedule == NULL || timer_paused) {
+        pthread_mutex_unlock(&sample_mutex);
+        return 0;
+    }
+    timer_paused = true;
+    while (timer_enqueuing) pthread_cond_wait(&sample_updated, &sample_mutex);
+    pthread_mutex_unlock(&sample_mutex);
+    return 1;
+}
+
+int clock_timer_resume(void) {
+    pthread_mutex_lock(&sample_mutex);
+    if (!timer_running || active_timer_schedule == NULL || !timer_paused) {
+        pthread_mutex_unlock(&sample_mutex);
+        return 0;
+    }
+    // Use fresh host time, not a sample cached before debugger exit.
+    uint64_t now;
+    if (!sample_running || clock_source_read_ns(&now) != 0 ||
+        active_timer_schedule->period_ns > UINT64_MAX - now) {
+        fprintf(stderr, "Unable to resume periodic timer.\n");
+        pthread_mutex_unlock(&sample_mutex);
+        return -1;
+    }
+    active_timer_schedule->deadline_ns = now + active_timer_schedule->period_ns;
+    timer_paused = false;
+    pthread_cond_broadcast(&sample_updated);
+    pthread_mutex_unlock(&sample_mutex);
+    return 0;
 }
 
 void clock_timer_stop(pthread_t* thread) {

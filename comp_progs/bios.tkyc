@@ -1123,7 +1123,9 @@ struct btimer {
 	void* callback;
 	void* args;
 	uint32 deadline;
-    uint8 active;
+    uint32 interval;
+    bool active;
+    bool recurring;
 }
 
 __interrupt void BIOS_TIMING() {
@@ -1169,8 +1171,8 @@ __freestanding void settimer(bios_reg* regs) {
 
     btimer* t = NULL;
 
-    for(int i = 0; i < 3; i++) {
-        if (!timers[i].active) t = &timers[i]; 
+    for(int i = 0; i < 10; i++) {
+        if (!timers[i].active) t = &timers[i];
     }
 
     if (!t) {
@@ -1188,6 +1190,8 @@ __freestanding void settimer(bios_reg* regs) {
     t.args = regs.di;
     t.deadline = deadline;
     t.active = 1;
+    t.recurring = regs.eax[0 : 7];
+    t.interval = regs.edx;
 
     regs.edx = (uint32) t;
 
@@ -1203,25 +1207,21 @@ void*[] timing_table = {systime, settimer};
 // ---------- BIOS TIMER HANDLER ---------- //
 
 __interrupt void BIOS_TIMER() {
-	__asm {
-		pshall
-	}
-	bios_reg* regs;
-	__asm {
-		mov regs, sp
-	}
+    __asm pshall
 	*timer_ticks += 1;
 
-    for(int i = 0; i < 3; i++) {
-        if (timers[i].active && timers[i].deadline <= *timer_ticks) {
-            timers[i].active = 0;
-            timers[i].callback(timers[i].args);
+    for(int i = 0; i < 10; i++) {
+        btimer* current = &timers[i];
+        if (current.active && current.deadline <= *timer_ticks) {
+            if (current.recurring) {
+                current.deadline = *timer_ticks + (current.interval / *timer_interval);
+            }
+            else current.active = 0;
+            
+            current.callback(current.args);
         }
     }
-
-	__asm {
-		popall
-	}
+    __asm popall
 	return;
 }
 

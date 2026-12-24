@@ -1,0 +1,38 @@
+[ADDRESS 0x2800]
+
+void main() {
+	__asm {
+		pshall
+		mov edx, 1000
+		mov si, &timertask
+		mov di, &payload
+		mov ah, 1
+		mov al, 1
+		int 0x3
+		popall
+	}
+	while (working) {
+		print(x);
+	}
+}
+
+void print(char* txt) {
+	__asm {
+		pshall
+		mov si, txt
+		mov edx, 0xffffffff
+		mov eex, 0
+		mov ah, 2
+		int 0x1
+		popall
+	}
+}
+
+void timertask(char* txt) {
+	print(txt);
+	//working = 0;
+}
+
+char[50] payload = "Hello from timer.";
+char[50] x = "Regular task.";
+bool working = 1;

@@ -15,7 +15,7 @@ void second_stage() {
     bprintmsg("Checking the boot catalog.", COLOR_WHITE, COLOR_BLACK);
 
     void* kernel = 0x19000;
-    void* kernel_start = 0x500;
+    void* kernel_start = 0x00;
 
     disk_read(0, 10, 10, kernel);
 

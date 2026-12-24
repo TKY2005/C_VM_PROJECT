@@ -4,6 +4,8 @@
 #include<Backend/FrameLayout.hpp>
 #include<array>
 #include<set>
+#include<optional>
+#include<map>
 #include<stdexcept>
 
 namespace tky {
@@ -45,6 +47,8 @@ class ScratchRegisters {
     std::set<std::string> writes;
     public:
     static const std::array<std::string, 8> order;
+    static std::optional<std::string> lowAlias(const std::string& reg, unsigned bytes);
+    static std::optional<std::string> root(const std::string& alias);
     void beginFunction();
     void beginOperation();
     void reserve(const std::string& alias);
@@ -57,11 +61,28 @@ class ScratchRegisters {
 struct AssemblyLine {
     AssemblyText text;
     bool label = false;
+    // Full-word copies and explicitly described register-only operations.
+    // Unknown operations, memory accesses and control transfers are barriers.
+    struct Copy { std::string destination, source; AssemblyText destinationText, sourceText; };
+    std::optional<Copy> copy = {};
+    bool boundary = true;
+    struct Effects {
+        std::set<std::string> reads, writes; // Full roots, including partial writes.
+        bool writesFlags = false;
+    };
+    std::optional<Effects> effects = {};
+    struct RegisterOperation {
+        std::string machine, sourceStorage;
+        AssemblyText destination, source;
+    };
+    std::optional<RegisterOperation> operation = {};
 };
 struct FunctionAssemblyPlan {
     std::vector<AssemblyLine> body;
     std::vector<std::string> modifiedRegisters;
     std::set<std::string> frameObjects;
+    void simplifyCopies(const FrameLayout* physical = nullptr);
+    void collectFrameObjects();
 };
 }
 #endif

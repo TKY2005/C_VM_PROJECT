@@ -42,5 +42,6 @@ uint32[20] x = {
 uint8 size = 0;
 
 funcptr f -> void(char*, ...);
-
-f printf = (f) 0xf9c019d6;
+// -O0: 16.35 seconds, 167,248,819 cycles
+// -O1: 4.15 seconds, 41,617,085 cycles
+f printf = (f) 0xf9c01899;

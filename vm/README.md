@@ -55,7 +55,14 @@ disks are created before the VM starts. `-l` enables logging as usual.
 
 ## VM shell
 
-The same operation is available in the VM shell, without needing `vm_init`:
+Entering the debug shell pauses the periodic timer interrupt source without
+stopping the monotonic clock sampler. Returning with `c` resumes it with a fresh
+full timer interval, so time spent debugging does not accumulate timer interrupts
+or trigger catch-up ticks. Interrupts already pending before entry are preserved.
+The timer worker is retained while paused; a timer that was already paused is not
+resumed by the debugger. CPU pacing is independently rebased on debugger exit.
+
+Disk creation is also available in the VM shell, without needing `vm_init`:
 
 ```text
 disk_create 0 64mb
